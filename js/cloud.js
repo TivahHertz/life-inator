@@ -67,6 +67,46 @@ export async function signIn(interactive) {
   return token;
 }
 
+/** Someone she shares with: Firebase mails a sign-in link (no Google needed). */
+export async function sendLink(email) {
+  if (!API_KEY) throw new Error('setup');
+  email = String(email || '').trim().toLowerCase();
+  const r = await (await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${API_KEY}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestType: 'EMAIL_SIGNIN', email, continueUrl: location.origin + location.pathname, canHandleCodeInApp: true }),
+  })).json();
+  if (r.error) throw new Error(r.error.message || 'sign-in');
+  localStorage.setItem('li.pendingEmail', email);
+  if (location.hash) localStorage.setItem('li.pendingHash', location.hash);
+}
+/** The mailed link came back to this page: its code is in the address. */
+export function linkCode() {
+  const q = new URLSearchParams(location.search);
+  let code = q.get('oobCode'), mode = q.get('mode');
+  for (const k of ['link', 'deep_link_id']) {
+    if (!code && q.get(k)) { try { const u = new URL(q.get(k)); code = u.searchParams.get('oobCode'); mode = u.searchParams.get('mode'); } catch (e) {} }
+  }
+  return code && mode === 'signIn' ? code : null;
+}
+export function pendingEmail() { return localStorage.getItem('li.pendingEmail') || ''; }
+export async function finishLink(code, email) {
+  email = String(email || '').trim().toLowerCase();
+  const r = await (await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithEmailLink?key=${API_KEY}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, oobCode: code }),
+  })).json();
+  if (!r.idToken) throw new Error((r.error && r.error.message) || 'sign-in');
+  token = r.idToken; tokenAt = Date.now(); refresh = r.refreshToken;
+  db.me = { email, name: email.split('@')[0], owner: false };
+  localStorage.setItem('li.refresh', refresh);
+  localStorage.setItem('li.me', JSON.stringify(db.me));
+  localStorage.setItem('li.signed', '1');
+  localStorage.removeItem('li.pendingEmail');
+  const h = localStorage.getItem('li.pendingHash') || ''; localStorage.removeItem('li.pendingHash');
+  history.replaceState(null, '', location.pathname + h);
+  return token;
+}
+export async function isOwnerEmail(email) { return (await sha256(String(email || '').trim().toLowerCase())) === OWNER_HASH; }
+
 async function guestRefresh(saved) {
   db.me = saved;
   refresh = refresh || localStorage.getItem('li.refresh');

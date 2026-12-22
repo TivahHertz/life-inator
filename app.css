@@ -91,6 +91,9 @@ textarea.ed{width:100%;min-height:240px;border:1.5px solid var(--o);border-radiu
 .signin{margin:auto;display:flex;flex-direction:column;align-items:center;gap:18px}
 .signin button{border:1.5px solid var(--o);border-radius:var(--r);padding:10px 22px;font-weight:600}
 .signin img{width:64px}
+.sform{display:flex;gap:8px}
+.sform input{border:1.5px solid var(--ln);background:var(--bg);color:var(--ink);border-radius:var(--r);padding:10px 12px;font:inherit;min-width:240px}
+.sform button{padding:10px 14px;display:flex;align-items:center}
 .status{font:500 12px Oxanium;color:var(--mu);text-align:center}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--bg);border:1.5px solid var(--ink);border-radius:var(--r);padding:8px 10px 8px 16px;display:flex;gap:12px;align-items:center;z-index:10}
 .toast button{border:1px solid var(--ln);border-radius:var(--r);padding:4px 10px;display:flex;gap:4px;align-items:center}

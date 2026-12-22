@@ -564,9 +564,27 @@ document.addEventListener('keydown', e => {
 });
 
 // ---------- start ----------
-function signInScreen() {
-  $('#app').innerHTML = `<div class="signin"><img src="icon.png" alt=""><button id="go">Sign in with Google</button><div class="status">${esc(C.state.error || '')}</div></div>`;
-  $('#go').onclick = async () => { try { await C.signIn(true); start(); } catch (e) { C.state.error = e.message; signInScreen(); } };
+function signInScreen(sent) {
+  const code = C.linkCode();
+  const mail = code ? C.pendingEmail() : '';
+  $('#app').innerHTML = `<div class="signin"><img src="icon.png" alt="">
+    <form id="sf" class="sform"><input id="em" type="email" autocomplete="email" placeholder="email" value="${esc(mail)}" required><button title="Sign in">${ic('arrow-right')}</button></form>
+    <div class="status">${esc(sent ? 'Link sent to ' + sent : C.state.error || '')}</div></div>`;
+  icons();
+  let owner = false;
+  const em = $('#em');
+  const check = async () => { owner = await C.isOwnerEmail(em.value); };
+  em.oninput = check; check();
+  $('#sf').onsubmit = async e => {
+    e.preventDefault();
+    const v = em.value.trim();
+    try {
+      if (owner) { await C.signIn(true); start(); return; }
+      if (code) { await C.finishLink(code, v); C.state.error = null; start(); return; }
+      await C.sendLink(v); C.state.error = null; signInScreen(v.toLowerCase());
+    } catch (x) { C.state.error = x.message; signInScreen(); }
+  };
+  if (code && mail) $('#sf').requestSubmit();
 }
 
 async function start() {
@@ -575,6 +593,7 @@ async function start() {
   const had = await C.loadLocal();
   if (had) draw();
   try {
+    if (C.linkCode()) { signInScreen(); return; }
     if (!had && !C.signedBefore()) { signInScreen(); return; }
     await C.sync(); draw();
   } catch (e) {
