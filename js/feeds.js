@@ -32,6 +32,72 @@ export async function load() {
   finally { feed.loading = false; }
 }
 
+// ---------- every day's files (the News and Email pages, long-press on their titles) ----------
+export const days = { news: null, today: null, files: new Map(), loading: false };
+/** The dates that have a file, newest first. */
+export async function loadDays(kind) {
+  if (days[kind] || days.loading) return;
+  days.loading = true;
+  try {
+    const q = encodeURIComponent(`'${FOLDER}' in parents and trashed=false and name contains '${kind}-'`);
+    const r = await (await g(`${API}?q=${q}&fields=files(id,name)&pageSize=1000`)).json();
+    const best = new Map();
+    for (const f of r.files || []) {
+      if (!f.name.startsWith(kind + '-') || !f.name.endsWith('.json')) continue;
+      const d = f.name.slice(kind.length + 1, kind.length + 11);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+      if (!best.has(d) || f.name > best.get(d).name) best.set(d, f);
+    }
+    days[kind] = [...best.entries()].sort((a, b) => b[0] < a[0] ? -1 : 1).map(([d, f]) => ({ date: d, id: f.id, data: null }));
+  } catch (e) { feed.error = e.message; }
+  finally { days.loading = false; }
+}
+export async function loadDay(item) {
+  if (item.data || item.loading) return;
+  item.loading = true;
+  try { item.data = await (await g(`${API}/${item.id}?alt=media`)).json(); } catch (e) { item.data = {}; }
+  item.loading = false;
+}
+
+// ---------- saved news (her bookmark on an article) ----------
+// Kept in Drive ("saved-news.json" in the feeds folder), so the phone can read the same list (2.7).
+const SAVED = 'saved-news.json';
+export const saved = { items: [], id: null, loaded: false, loading: false };
+const keyOf = o => (o.title || '') + '|' + ((sources(o)[0] || {}).link || '');
+export async function loadSaved() {
+  if (saved.loading) return;
+  saved.loading = true;
+  try {
+    const q = encodeURIComponent(`'${FOLDER}' in parents and trashed=false and name='${SAVED}'`);
+    const r = await (await g(`${API}?q=${q}&fields=files(id,name)`)).json();
+    const f = (r.files || [])[0];
+    saved.id = f ? f.id : null;
+    saved.items = f ? ((await (await g(`${API}/${f.id}?alt=media`)).json()).items || []) : [];
+    saved.loaded = true;
+  } catch (e) { feed.error = e.message; }
+  finally { saved.loading = false; }
+}
+export function isSaved(o) { const k = keyOf(o); return saved.items.some(x => keyOf(x) === k); }
+/** Saves or takes off one article (reads the file first, so the phone's changes stay). */
+export async function toggleSaved(o) {
+  await loadSaved();
+  const k = keyOf(o);
+  if (saved.items.some(x => keyOf(x) === k)) saved.items = saved.items.filter(x => keyOf(x) !== k);
+  else saved.items.unshift({ title: o.title, what: o.what || '', section: o.section || null, sources: sources(o), saved: new Date().toLocaleDateString('sv') });
+  const body = JSON.stringify({ items: saved.items });
+  const tok = await driveToken();
+  if (saved.id) {
+    const r = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${saved.id}?uploadType=media`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' }, body });
+    if (!r.ok) throw new Error(r.status + '');
+  } else {
+    const b = 'li' + Date.now();
+    const multi = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: SAVED, parents: [FOLDER], mimeType: 'application/json' })}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${b}--`;
+    const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'multipart/related; boundary=' + b }, body: multi });
+    if (!r.ok) throw new Error(r.status + '');
+    saved.id = (await r.json()).id;
+  }
+}
+
 export const list = (o, k) => (o && Array.isArray(o[k]) ? o[k] : []);
 export function neboState() {
   const n = feed.today && feed.today.nebo;

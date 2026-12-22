@@ -19,13 +19,15 @@ let refresh = null;                       // guest: Firebase refresh token
 export const state = { status: 'idle', error: null, last: 0 };
 
 function waitForGis() {
+  // Already there: no wait, so the Google window still opens from the tap.
+  if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
   return new Promise(res => { const t = setInterval(() => { if (window.google && google.accounts && google.accounts.oauth2) { clearInterval(t); res(); } }, 100); });
 }
 
-function googleToken(scope, prompt) {
+function googleToken(scope, prompt, hint) {
   return new Promise((res, rej) => {
     const c = google.accounts.oauth2.initTokenClient({
-      client_id: CLIENT_ID, scope,
+      client_id: CLIENT_ID, scope, ...(hint ? { login_hint: hint } : {}),
       callback: r => r.error ? rej(new Error(r.error)) : res(r.access_token),
       error_callback: e => rej(new Error(e.type || 'sign-in')),
     });
@@ -41,15 +43,19 @@ async function sha256(s) {
 /** Her own sign-in: one Google window that asks for everything at once. Later refreshes reuse it quietly. */
 export async function signIn(interactive) {
   if (!CLIENT_ID) throw new Error('setup');
-  await waitForGis();
   const saved = JSON.parse(localStorage.getItem('li.me') || 'null');
   if (!interactive && saved && !saved.owner) return guestRefresh(saved);
-  const t = await googleToken(BASIC + ' ' + OWNER_SCOPE, interactive ? 'select_account' : '');
+  // Google only opens its window after a tap, so a reload never asks by itself: it reuses the saved hour-long
+  // permission, and once that runs out the cloud shows Reconnect (22 Dec: the window opened alone and closed).
+  if (!interactive) throw new Error('reconnect');
+  await waitForGis();
+  const t = await googleToken(BASIC + ' ' + OWNER_SCOPE, saved && saved.owner ? '' : 'select_account', saved && saved.owner ? saved.email : '');
   const me = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + t } })).json();
   const email = String(me.email || '').toLowerCase();
   if ((await sha256(email)) !== OWNER_HASH) throw new Error('Pick your own Google account');
   db.me = { email, name: me.given_name || me.name || email, owner: true };
   token = t; tokenAt = Date.now();
+  localStorage.setItem('li.tok', JSON.stringify({ t, at: tokenAt }));
   localStorage.setItem('li.me', JSON.stringify(db.me));
   localStorage.setItem('li.signed', '1');
   return token;
@@ -135,18 +141,23 @@ async function guestRefresh(saved) {
 
 export function signedBefore() { return localStorage.getItem('li.signed') === '1'; }
 export function restoreMe() { const s = JSON.parse(localStorage.getItem('li.me') || 'null'); if (s) db.me = s; return s; }
-export function signOut() { ['li.me', 'li.signed', 'li.refresh'].forEach(k => localStorage.removeItem(k)); token = null; }
+export function signOut() { ['li.me', 'li.signed', 'li.refresh', 'li.tok'].forEach(k => localStorage.removeItem(k)); token = null; }
 
 async function tok() {
-  if (token && Date.now() - tokenAt < 50 * 60 * 1000) return token;
+  if (!token && db.me.owner) { const s = JSON.parse(localStorage.getItem('li.tok') || 'null'); if (s) { token = s.t; tokenAt = s.at; } }
+  if (token && Date.now() - tokenAt < 55 * 60 * 1000) return token;
+  token = null;
   return signIn(false);
 }
+/** Her tap on Reconnect: Google's window for her own account, no account list. */
+export function reconnect() { return signIn(true); }
+export function needsReconnect() { return state.error === 'reconnect'; }
 export async function driveToken() { return db.me.owner ? tok() : null; }
 
 async function call(method, url, body) {
   for (let i = 0; i < 2; i++) {
     const r = await fetch(url, { method, headers: { Authorization: 'Bearer ' + await tok(), 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
-    if (r.status === 401 && i === 0) { token = null; continue; }
+    if (r.status === 401 && i === 0) { token = null; localStorage.removeItem('li.tok'); continue; }
     if (!r.ok) throw new Error(r.status + ' ' + (await r.text()).slice(0, 200));
     return r.json();
   }
@@ -165,7 +176,7 @@ export async function loadLocal() {
     if (!s || (s.who && s.who !== db.me.email)) return false;
     db.pages = new Map(s.pages.map(n => [n.id, n]));
     db.tasks = new Map(s.tasks.map(t => [t.id, t]));
-    db.cards = s.cards || null;
+    db.cards = s.cards || null; db.cardsAt = s.cardsAt || 0;
     db.shares = s.shares || {}; db.sharesAt = s.sharesAt || 0;
     db.chat = new Map((s.chat || []).map(m => [m.id, m]));
     db.recent = s.recent || []; db.recentAt = s.recentAt || 0;
@@ -178,7 +189,7 @@ export async function loadLocal() {
 }
 export async function saveLocal() {
   await kvSet('data', {
-    who: db.me.email, pages: [...db.pages.values()], tasks: [...db.tasks.values()], cards: db.cards, shares: db.shares, sharesAt: db.sharesAt,
+    who: db.me.email, pages: [...db.pages.values()], tasks: [...db.tasks.values()], cards: db.cards, cardsAt: db.cardsAt, shares: db.shares, sharesAt: db.sharesAt,
     chat: [...db.chat.values()], recent: db.recent, recentAt: db.recentAt, acc: [...db.acc.entries()], dirty: [...dirty], pulled: state.pulled || '1970-01-01T00:00:00Z',
   });
 }
@@ -193,7 +204,7 @@ function takeIn(doc) {
   const f = doc.fields || {}, keyName = doc.name.slice(doc.name.lastIndexOf('/') + 1);
   const kind = f.k && f.k.stringValue, del = f.d && f.d.booleanValue, u = Number(f.u && f.u.integerValue || 0);
   const json = f.j && f.j.stringValue;
-  if (kind === 'c') { if (!del && json) db.cards = JSON.parse(json); return true; }
+  if (kind === 'c') { if (!del && json && !(dirty.has('c:today') && db.cardsAt > u)) { db.cards = JSON.parse(json); db.cardsAt = u; dirty.delete('c:today'); } return true; }
   if (kind === 's') { if (!del && json && !dirty.has('s:share')) { db.shares = JSON.parse(json); db.sharesAt = u; } return true; }
   if (kind === 'o') { if (!del && json) mergeRecent(JSON.parse(json)); return true; }
   const map = kind === 'p' ? db.pages : kind === 't' ? db.tasks : kind === 'm' ? db.chat : null;
@@ -215,14 +226,15 @@ function writeOf(dk, acc) {
   let item = null, key;
   if (kind === 's') { key = 'c_share'; item = db.shares; }
   else if (kind === 'o') { key = 'c_recent'; item = db.recent; }
+  else if (kind === 'c') { key = 'c_today'; item = db.cards; }
   else {
     const map = kind === 'p' ? db.pages : kind === 't' ? db.tasks : db.chat;
     item = map.get(id) || null;
     key = `${kind}_${safeId(id)}`;
   }
-  const u = kind === 's' ? db.sharesAt : kind === 'o' ? db.recentAt : item ? item.updated || item.at || Date.now() : Date.now();
+  const u = kind === 's' ? db.sharesAt : kind === 'o' ? db.recentAt : kind === 'c' ? db.cardsAt : item ? item.updated || item.at || Date.now() : Date.now();
   const fields = { k: { stringValue: kind }, u: { integerValue: String(u || Date.now()) }, d: { booleanValue: !item } };
-  if (item) fields.j = { stringValue: JSON.stringify(Array.isArray(item) || kind === 's' ? item : strip(item)) };
+  if (item) fields.j = { stringValue: JSON.stringify(Array.isArray(item) || kind === 's' || kind === 'c' ? item : strip(item)) };
   const a = acc(dk);
   if (a && a.r.length) { fields.r = listField(a.r); fields.w = listField(a.w); if (a.sr) fields.sr = { stringValue: a.sr }; }
   return { update: { name: `${DOCS}/life/${key}`, fields }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] };
@@ -274,7 +286,7 @@ export async function sync() {
     })() : dk => db.acc.get(dk);
     const writes = [];
     for (const dk of [...dirty]) {
-      if (!db.me.owner && (dk[0] === 's' || dk[0] === 'o')) continue;
+      if (!db.me.owner && (dk[0] === 's' || dk[0] === 'o' || dk[0] === 'c')) continue;
       writes.push(writeOf(dk, acc));
     }
     for (let i = 0; i < writes.length; i += 400) await call('POST', BASE + ':commit', { writes: writes.slice(i, i + 400) });

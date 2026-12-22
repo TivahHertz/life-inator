@@ -17,6 +17,10 @@ export function shownIds() {
 }
 export function setShown(ids) { localStorage.setItem('li.cals', JSON.stringify(ids)); cal.events = new Map(); cal.from = cal.to = null; cal.error = null; }
 
+/** Calendars Today's week shows besides the ones the calendar shows (per device, like the phone). */
+export function extraIds() { return JSON.parse(localStorage.getItem('li.today.cals') || '[]'); }
+export function setExtra(ids) { localStorage.setItem('li.today.cals', JSON.stringify(ids)); cal.events = new Map(); cal.from = cal.to = null; cal.error = null; }
+
 export const dayKey = d => d.toLocaleDateString('sv');
 
 /** Loads the calendars once, then every shown calendar's events from `from` to `to` (Date). */
@@ -26,7 +30,7 @@ export async function load(from, to) {
   try {
     if (!cal.calendars.length) cal.calendars = (await g(`${API}/users/me/calendarList?maxResults=250`)).items || [];
     if (cal.from && cal.from <= from && cal.to >= to) return;
-    const ids = shownIds();
+    const ids = [...new Set([...shownIds(), ...extraIds()])];
     const by = new Map();
     for (const id of ids) {
       let page = '';

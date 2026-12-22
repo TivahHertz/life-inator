@@ -1,9 +1,11 @@
 // Life-Inator data in the browser: the same pages and tasks as the Android app (same JSON fields).
 export const STATE_PCT = [0, 25, 50, 75, 100];
 export const STATES = ['Not started', 'Started', 'Working on it', 'Almost done', 'Done'];
-export const WHEN = ['Now', 'Week', 'Month', 'Stand-by'];
+export const WHEN = ['Now', 'Week', 'Month', 'Semester', 'Year', 'Pool', 'Stand-by'];
+export const WHERE = ['Lounge', 'Active', 'Outside'];
+export const IMPORTANCE = ['Urgent', 'Someday', 'Whenever'];
 
-export const db = { pages: new Map(), tasks: new Map(), cards: null };
+export const db = { pages: new Map(), tasks: new Map(), cards: null, cardsAt: 0 };
 
 export const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'w-' + Date.now() + '-' + Math.random().toString(36).slice(2));
 
@@ -140,6 +142,7 @@ export function onChange(f) { listeners.push(f); }
 export function changed(kind, id) { dirty.add(kind + ':' + id); for (const f of listeners) f(); }
 
 export function touchPage(n) { n.updated = Date.now(); changed('p', n.id); }
+export function touchCards() { db.cardsAt = Date.now(); changed('c', 'today'); }
 export function touchShares() { db.sharesAt = Date.now(); changed('s', 'share'); }
 export function touchTask(t) { t.updated = Date.now(); changed('t', t.id); }
 export function setPct(t, p) { t.pct = Math.max(0, Math.min(100, p)); t.doneOn = t.pct >= 100 ? new Date().toLocaleDateString('sv') : null; touchTask(t); }
