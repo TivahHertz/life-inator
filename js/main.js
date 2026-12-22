@@ -571,15 +571,12 @@ function signInScreen(sent) {
     <form id="sf" class="sform"><input id="em" type="email" autocomplete="email" placeholder="email" value="${esc(mail)}" required><button title="Sign in">${ic('arrow-right')}</button></form>
     <div class="status">${esc(sent ? 'Link sent to ' + sent : C.state.error || '')}</div></div>`;
   icons();
-  let owner = false;
   const em = $('#em');
-  const check = async () => { owner = await C.isOwnerEmail(em.value); };
-  em.oninput = check; check();
   $('#sf').onsubmit = async e => {
     e.preventDefault();
     const v = em.value.trim();
     try {
-      if (owner) { await C.signIn(true); start(); return; }
+      if (C.isOwnerEmailNow(v)) { await C.signIn(true); C.state.error = null; start(); return; }
       if (code) { await C.finishLink(code, v); C.state.error = null; start(); return; }
       await C.sendLink(v); C.state.error = null; signInScreen(v.toLowerCase());
     } catch (x) { C.state.error = x.message; signInScreen(); }
@@ -604,4 +601,5 @@ async function start() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') doSync(); });
 }
 window.__li = { draw, go, M };
+addEventListener('error', e => { const a = document.getElementById('app'); if (a && !a.children.length) a.innerHTML = `<div class="signin"><div class="status">${esc(String(e.message || e))}</div></div>`; });
 start();

@@ -38,30 +38,18 @@ async function sha256(s) {
   return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
-/** The button: who is this? Then the owner's full access, or a Firebase sign-in for someone she shares with. */
+/** Her own sign-in: one Google window that asks for everything at once. Later refreshes reuse it quietly. */
 export async function signIn(interactive) {
   if (!CLIENT_ID) throw new Error('setup');
   await waitForGis();
   const saved = JSON.parse(localStorage.getItem('li.me') || 'null');
   if (!interactive && saved && !saved.owner) return guestRefresh(saved);
-  const basic = await googleToken(saved && saved.owner ? BASIC + ' ' + OWNER_SCOPE : BASIC, interactive ? 'select_account' : '');
-  const me = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + basic } })).json();
+  const t = await googleToken(BASIC + ' ' + OWNER_SCOPE, interactive ? 'select_account' : '');
+  const me = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + t } })).json();
   const email = String(me.email || '').toLowerCase();
-  const owner = (await sha256(email)) === OWNER_HASH;
-  db.me = { email, name: me.given_name || me.name || email, owner };
-  if (owner) {
-    token = saved && saved.owner && !interactive ? basic : await googleToken(BASIC + ' ' + OWNER_SCOPE, interactive ? 'consent' : '');
-    tokenAt = Date.now();
-  } else {
-    if (!API_KEY) throw new Error('setup');
-    const r = await (await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=${API_KEY}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ postBody: `access_token=${basic}&providerId=google.com`, requestUri: location.origin, returnSecureToken: true }),
-    })).json();
-    if (!r.idToken) throw new Error((r.error && r.error.message) || 'sign-in');
-    token = r.idToken; tokenAt = Date.now(); refresh = r.refreshToken;
-    localStorage.setItem('li.refresh', refresh);
-  }
+  if ((await sha256(email)) !== OWNER_HASH) throw new Error('Pick your own Google account');
+  db.me = { email, name: me.given_name || me.name || email, owner: true };
+  token = t; tokenAt = Date.now();
   localStorage.setItem('li.me', JSON.stringify(db.me));
   localStorage.setItem('li.signed', '1');
   return token;
@@ -105,6 +93,32 @@ export async function finishLink(code, email) {
   history.replaceState(null, '', location.pathname + h);
   return token;
 }
+/** Same check without waiting, so the Google window opens straight from the tap. */
+function sha256Sync(str) {
+  const K = [], H = [];
+  let n = 2;
+  const frac = x => (x - Math.floor(x)) * 4294967296 | 0;
+  while (K.length < 64) { let p = true; for (let d = 2; d * d <= n; d++) if (n % d === 0) { p = false; break; } if (p) { if (H.length < 8) H.push(frac(Math.pow(n, 1 / 2))); K.push(frac(Math.pow(n, 1 / 3))); } n++; }
+  const b = new TextEncoder().encode(str), l = b.length, words = new Array(((l + 9 + 63) >> 6) << 4).fill(0);
+  for (let i = 0; i < l; i++) words[i >> 2] |= b[i] << (24 - (i % 4) * 8);
+  words[l >> 2] |= 0x80 << (24 - (l % 4) * 8);
+  words[words.length - 1] = l * 8;
+  const r = (x, c) => (x >>> c) | (x << (32 - c));
+  const h = H.slice();
+  for (let j = 0; j < words.length; j += 16) {
+    const w = words.slice(j, j + 16);
+    let [a, bb, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i++) {
+      if (i >= 16) { const x = w[i - 15], y = w[i - 2]; w[i] = (w[i - 16] + (r(x, 7) ^ r(x, 18) ^ (x >>> 3)) + w[i - 7] + (r(y, 17) ^ r(y, 19) ^ (y >>> 10))) | 0; }
+      const t1 = (hh + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+      const t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c))) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+    }
+    [a, bb, c, d, e, f, g, hh].forEach((v, i) => { h[i] = (h[i] + v) | 0; });
+  }
+  return h.map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
+export function isOwnerEmailNow(email) { return sha256Sync(String(email || '').trim().toLowerCase()) === OWNER_HASH; }
 export async function isOwnerEmail(email) { return (await sha256(String(email || '').trim().toLowerCase())) === OWNER_HASH; }
 
 async function guestRefresh(saved) {
