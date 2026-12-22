@@ -54,6 +54,19 @@ export function sortTasks(l) {
     return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
   });
 }
+/** Puts t right before or after target, at target's level (the phone's placeNear). */
+export function placeNear(t, target, after) {
+  if (t === target) return false;
+  for (let x = target.parent; x; x = (db.tasks.get(x) || {}).parent) if (x === t.id) return false;
+  const p = target.parent || null;
+  const sib = sortTasks([...db.tasks.values()].filter(x => x !== t && (x.parent || null) === p));
+  const i = sib.indexOf(target), a0 = key(target);
+  const b0 = after ? (i + 1 < sib.length ? key(sib[i + 1]) : a0 + 60000) : (i > 0 ? key(sib[i - 1]) : a0 - 60000);
+  t.parent = p; t.order = (a0 + b0) / 2;
+  t.pinned = !!target.pinned && (after ? i + 1 < sib.length && !!sib[i + 1].pinned : true);
+  touchTask(t);
+  return true;
+}
 export function kids(id) { return sortTasks([...db.tasks.values()].filter(t => t.parent === id && !t.archived)); }
 export function progress(t) {
   const k = [...db.tasks.values()].filter(x => x.parent === t.id);

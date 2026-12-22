@@ -12,7 +12,7 @@ import { db, dirty, reindex, access, safeId, mergeRecent } from './model.js';
 const DOCS = `projects/${PROJECT}/databases/(default)/documents`;
 const BASE = `https://firestore.googleapis.com/v1/${DOCS}`;
 const BASIC = 'openid email profile';
-const OWNER_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar.readonly';
+const OWNER_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events';
 let token = null, tokenAt = 0;          // owner: Google access token; guest: Firebase ID token
 let refresh = null;                       // guest: Firebase refresh token
 
