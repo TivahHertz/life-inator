@@ -4,6 +4,7 @@ import * as C from './cloud.js';
 import { render as md, toggleLine } from './md.js';
 import * as N from './notes.js';
 import * as K from './calendar.js';
+import * as F from './feeds.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -22,45 +23,73 @@ let editing = null; // {id, part}
 function icons() { if (window.lucide) lucide.createIcons({ attrs: { 'stroke-width': 1.6 } }); }
 
 // ---------- routing ----------
+const TABS = ['today', 'home', 'tasks', 'notes', 'journal', 'calendar'];
+function firstTab() { return M.db.me.owner ? 'today' : 'home'; }
 function go(name, id) { location.hash = name === 'page' ? 'p-' + id : name === 'note' ? 'n-' + id : name; }
 function readHash() {
   const h = decodeURIComponent(location.hash.slice(1));
   // "#p=<id>" is the link the phone's Share sends.
-  if (h.startsWith('p-') || h.startsWith('p=')) { view = { name: 'page', id: h.slice(2) }; if (M.db.pages.has(view.id)) M.opened(view.id); }
+  if (h.startsWith('p-') || h.startsWith('p=')) {
+    const id = h.slice(2), n = M.db.pages.get(id);
+    // A journal opens the Journal tab with that journal picked (same as the phone).
+    if (n && n.is === 'journal') { jFilter = id; view = { name: 'journal', id: null }; return; }
+    view = { name: 'page', id }; if (n) M.opened(id);
+  }
   else if (h.startsWith('n-')) view = { name: 'note', id: h.slice(2) };
-  else view = { name: ['tasks', 'today', 'notes', 'calendar'].includes(h) ? h : 'home', id: null };
+  else view = { name: TABS.includes(h) && (M.db.me.owner || h === 'home' || h === 'tasks') ? h : firstTab(), id: null };
 }
 addEventListener('hashchange', () => { readHash(); editing = null; draw(); after(); });
 
 // ---------- shell ----------
+// The phone's tab order (Today, Home, Tasks, Notes, Journal, Calendar); the places list folds from the button above the cloud.
 function rail() {
-  const items = M.db.me.owner ? [['house', 'Home', 'home'], ['sun', 'Today', 'today'], ['square-check', 'Tasks', 'tasks'], ['notebook-pen', 'Notes', 'notes'], ['calendar', 'Calendar', 'calendar']] : [['house', 'Home', 'home'], ['square-check', 'Tasks', 'tasks']];
-  return `<nav class="rail">${items.map(([i, l, k]) => `<button data-go="${k}" class="${view.name === k || (k === 'home' && view.name === 'page') || (k === 'notes' && view.name === 'note') ? 'on' : ''}">${ic(i)}<span>${l}</span></button>`).join('')}
-    <div class="grow"></div><button data-act="sync" title="Sync">${ic(C.state.status === 'error' ? 'cloud-alert' : C.state.status === 'syncing' ? 'refresh-cw' : 'cloud')}</button></nav>`;
+  const items = M.db.me.owner
+    ? [['sun', 'Today', 'today'], ['house', 'Home', 'home'], ['square-check', 'Tasks', 'tasks'], ['notebook-pen', 'Notes', 'notes'], ['book-open-text', 'Journal', 'journal'], ['calendar', 'Calendar', 'calendar']]
+    : [['house', 'Home', 'home'], ['square-check', 'Tasks', 'tasks']];
+  const pg = view.name === 'page' && M.db.pages.get(view.id);
+  const cur = pg && pg.is === 'day' ? 'journal' : view.name === 'page' ? 'home' : view.name === 'note' ? 'notes' : view.name;
+  return `<nav class="rail">${items.map(([i, l, k]) => `<button data-go="${k}" class="${cur === k ? 'on' : ''}">${ic(i)}<span>${l}</span></button>`).join('')}
+    <div class="grow"></div><button data-act="pane" title="Places">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button>
+    <button data-act="sync" title="Sync">${ic(C.state.status === 'error' ? 'cloud-alert' : C.state.status === 'syncing' ? 'refresh-cw' : 'cloud')}</button></nav>`;
 }
 
 function openCount(n) { return M.tasksIn(n).filter(t => t.pct < 100).length; }
 
+// Places list: nested, each place with its own toggle to show what's inside it.
+const treeOpen = JSON.parse(localStorage.getItem('li.tree') || '{}');
+function treeKids(n) { return M.children(n.id).filter(c => c.is !== 'day' && !(M.isProject(c) && (c.phase === 'Cold' || c.phase === 'Done'))); }
+function ancestors(id) {
+  const out = new Set(), seen = new Set();
+  let n = M.db.pages.get(id);
+  while (n && (n.parents || []).length && !seen.has(n.id)) { seen.add(n.id); out.add(n.parents[0]); n = M.db.pages.get(n.parents[0]); }
+  return out;
+}
 function pane() {
   let re = null;
   if (paneQ) { try { re = new RegExp(paneQ, 'i'); } catch (e) { re = null; } }
   let h = `<label class="sb${paneQ ? ' has' : ''}">${ic('search')}<input id="pq" placeholder="regex search" value="${esc(paneQ)}"><button class="x" data-act="pqx">${ic('x')}</button></label>`;
   if (re) {
-    for (const n of M.db.pages.values()) if (n.is !== 'day' && !M.isDatabase(n) && re.test(n.name || ''))
-      h += placeRow(n, '');
+    for (const n of M.db.pages.values()) if (n.is !== 'day' && !M.isDatabase(n) && re.test(n.name || '')) h += placeRow(n, '');
     return h;
   }
-  if (!M.db.me.owner) {
-    for (const r of M.sharedRoots()) { h += placeRow(r, ''); for (const c of M.children(r.id)) if (c.is !== 'day') h += placeRow(c, 'in'); }
-    return h;
-  }
+  const up = view.name === 'page' ? ancestors(view.id) : new Set();
+  if (!M.db.me.owner) { for (const r of M.sharedRoots()) h += treeRow(r, 0, up, new Set()); return h; }
   for (const top of M.tops()) {
     h += `<div class="gh">${esc(top.name)}</div>`;
-    for (const c of M.children(top.id)) {
-      if (c.is === 'day' || M.isProject(c) && (c.phase === 'Cold' || c.phase === 'Done')) continue;
-      h += placeRow(c, '');
-    }
+    for (const c of treeKids(top)) h += treeRow(c, 0, up, new Set([top.id]));
   }
+  return h;
+}
+function treeRow(n, depth, up, seen) {
+  if (seen.has(n.id)) return '';
+  const s2 = new Set(seen); s2.add(n.id);
+  const kids = treeKids(n);
+  const open = kids.length && (treeOpen[n.id] || up.has(n.id));
+  const k = M.plain(n) ? '' : openCount(n);
+  const sel = view.name === 'page' && view.id === n.id;
+  let h = `<div class="tr${sel ? ' sel' : ''}" style="padding-left:${depth * 16}px"><button class="tv2" ${kids.length ? `data-tree="${esc(n.id)}"` : 'tabindex="-1"'}>${kids.length ? ic(open ? 'chevron-down' : 'chevron-right') : ''}</button>`
+    + `<button class="rb" data-page="${esc(n.id)}">${ic(iconOf(n), n.iconOrange ? 'or' : '')}<span class="rn">${esc(n.name)}</span><em>${k || ''}</em></button></div>`;
+  if (open) for (const c of kids) h += treeRow(c, depth + 1, up, s2);
   return h;
 }
 function placeRow(n, cls) {
@@ -68,13 +97,14 @@ function placeRow(n, cls) {
   const sel = view.name === 'page' && view.id === n.id;
   return `<button class="rw ${cls}${sel ? ' sel' : ''}" data-page="${esc(n.id)}">${ic(iconOf(n), n.iconOrange ? 'or' : '')}<span class="rn">${esc(n.name)}</span><em>${k || ''}</em></button>`;
 }
+function title(t, right = '') { return `<header class="tt"><div class="tw"><h1>${t}</h1></div>${right}</header>`; }
 
 // ---------- pieces ----------
-function ring(p, size = 96) {
+function ring(p, size = 96, label = true) {
   const r = 42, c = 2 * Math.PI * r, d = (p / 100) * c;
-  return `<svg class="ring" viewBox="0 0 100 100" width="${size}" height="${size}"><circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--track)" stroke-width="6"/>
-    <circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--o)" stroke-width="6" stroke-linecap="round" stroke-dasharray="${d} ${c}" transform="rotate(-90 50 50)"/>
-    <text x="50" y="58" text-anchor="middle">${p}%</text></svg>`;
+  return `<svg class="ring" viewBox="0 0 100 100" width="${size}" height="${size}"><circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--track)" stroke-width="${label ? 6 : 10}"/>
+    <circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--o)" stroke-width="${label ? 6 : 10}" stroke-linecap="round" stroke-dasharray="${d} ${c}" transform="rotate(-90 50 50)"/>
+    ${label ? `<text x="50" y="58" text-anchor="middle">${p}%</text>` : ''}</svg>`;
 }
 function bar(p) { return `<div class="bar"><i style="width:${Math.max(0, p)}%"></i></div>`; }
 function taskWritable(t) { return M.db.me.owner || ((M.db.acc.get('t:' + t.id) || { w: [] }).w.includes(M.db.me.email)); }
@@ -101,56 +131,80 @@ function taskRow(t, depth = 0, showPlace = true) {
   return h;
 }
 
-function toggle(key, title, count, body, icon) {
+function toggle(key, ttl, count, body, icon) {
   const open = openToggles[key] !== false;
-  return `<button class="sh" data-toggle="${esc(key)}">${ic(open ? 'chevron-down' : 'chevron-right', 'cv')}${icon ? ic(icon) : ''}<h2>${esc(title)}</h2><em>${count === '' ? '' : count}</em></button>${open ? `<div>${body}</div>` : ''}`;
+  return `<button class="sh" data-toggle="${esc(key)}">${ic(open ? 'chevron-down' : 'chevron-right', 'cv')}${icon ? ic(icon) : ''}<h2>${esc(ttl)}</h2><em>${count === '' || count == null || count < 0 ? '' : count}</em></button>${open ? `<div class="sec">${body}</div>` : ''}`;
 }
 
-function textArea(n, part) {
+function textArea(n, part, lined) {
   const src = M.textOf(n[part]);
   if (!M.canWrite(n)) return `<div class="txt">${src ? md(src) : '<p>&nbsp;</p>'}</div>`;
   if (editing && editing.id === n.id && editing.part === part)
-    return `<textarea class="ed" id="ed" data-id="${esc(n.id)}" data-part="${part}">${esc(src)}</textarea>`;
-  return `<div class="txt" data-edit="${esc(n.id)}" data-part="${part}">${src ? md(src) : '<p>&nbsp;</p>'}</div>`;
+    return `<textarea class="ed${lined ? ' lined' : ''}" id="ed" data-id="${esc(n.id)}" data-part="${part}">${esc(src)}</textarea>`;
+  return `<div class="txt${lined ? ' lined' : ''}" data-edit="${esc(n.id)}" data-part="${part}">${src ? md(src) : '<p>&nbsp;</p>'}</div>`;
 }
 
 function header(n) {
   const path = M.path(n);
-  return `<header class="tt"><button class="ib" data-act="pane" title="Places">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button>
-    <button class="ib" data-act="back">${ic('chevron-left')}</button><span class="ib">${ic(iconOf(n), n.iconOrange ? 'or' : '')}</span>
+  return `<header class="tt"><button class="ib" data-act="back">${ic('chevron-left')}</button><span class="ib">${ic(iconOf(n), n.iconOrange ? 'or' : '')}</span>
     <div class="tw"><h1>${esc(n.name)}</h1>${path.length ? `<div class="pth">${path.map(p => `<button data-page="${esc(p.id)}">${esc(p.name)}</button>`).join('<span class="ps">›</span>')}</div>` : ''}</div>
     ${M.canWrite(n) ? `<button class="ib" data-menu="${esc(n.id)}">${ic('ellipsis-vertical')}</button>` : ''}</header>`;
 }
 
+// Highlights band: ring, bar or cards (her pick per place, the phone's hlStyle).
+function stat(v) {
+  return `<div class="stat${v.warn ? ' warn' : ''}">${v.icon && !v.big ? ic(v.icon) : ''}<b>${esc(v.big)}</b><small>${esc(v.label)}</small></div>`;
+}
 function highlights(n) {
   const hs = M.highlightsOf(n).map(h => ({ h, v: M.hlValue(n, h) }));
-  const first = hs[0];
-  const main = first.h.ring && first.v.pct != null ? ring(first.v.pct) + `<small>${esc(first.v.label)}</small>` : first.v.icon && !first.v.big ? `<span class="stat">${ic(first.v.icon)}<small>${esc(first.v.label)}</small></span>`
-    : `<span class="stat"><b>${esc(first.v.big)}</b><small>${esc(first.v.label)}</small></span>`;
-  // 532B: a countdown past its date counts up as a warning (orange on faded orange).
-  const rest = hs.slice(1).map(({ h, v }) => `<div class="stat${v.warn ? ' warn' : ''}">${h.ring && v.pct != null ? ring(v.pct, 60) : `${v.icon && !v.big ? ic(v.icon) : ''}<b>${esc(v.big)}</b>`}<small>${esc(v.label)}</small></div>`).join('');
-  return `<div class="band"><div class="main">${main}</div>${rest}</div>`;
+  const first = hs[0], style = n.hlStyle || 'ring';
+  if (style === 'ring') {
+    const main = (first.h.ring || first.v.pct != null) ? (first.v.pct != null ? ring(first.v.pct) : `<span class="inf">${ic('infinity')}</span>`) + `<small>${esc(first.v.label)}</small>` : stat(first.v);
+    const rest = hs.slice(1).map(({ h, v }) => h.ring && v.pct != null ? `<div class="stat">${ring(v.pct, 60)}<small>${esc(v.label)}</small></div>` : stat(v)).join('');
+    return `<div class="band"><div class="main">${main}</div>${rest}</div>`;
+  }
+  const top = first.v.pct != null ? `<div class="hbar">${bar(first.v.pct)}<b>${first.v.pct}%</b></div>`
+    : first.v.big ? `<div class="hbar"><b>${esc(first.v.big)}</b><small>${esc(first.v.label)}</small></div>` : `<div class="hbar">${ic('infinity')}</div>`;
+  return `<div class="band col">${top}<div class="hrow${style === 'cards' ? ' cards' : ''}">${hs.slice(1).map(({ v }) => stat(v)).join('')}</div></div>`;
 }
 
+// Project tiles: bar, or a ring when she picks rings (per device, like every look).
+let rings = localStorage.getItem('li.rings') === '1';
+function tile(c) {
+  const open = M.tasksIn(c).filter(t => t.pct < 100).length;
+  const p = M.progressOfPage(c);
+  const prog = p < 0 ? ic('infinity') : rings ? `<span class="tring">${ring(p, 34, false)}<span>${p}%</span></span>` : bar(p);
+  return `<button class="tl${c.star ? ' star' : ''}" data-page="${esc(c.id)}"><span class="tc">${open || ''}</span>${ic(iconOf(c), c.iconOrange ? 'or' : '')}<b>${esc(c.name)}</b>${prog}</button>`;
+}
+function smallTile(c) {
+  const open = M.tasksIn(c).filter(t => t.pct < 100).length;
+  return `<button class="tl sm${c.star ? ' star' : ''}" data-page="${esc(c.id)}"><span class="tc">${open || ''}</span>${ic(iconOf(c), c.iconOrange ? 'or' : '')}<b>${esc(c.name)}</b></button>`;
+}
+
+// Same order as the phone: highlights, pinned note, the page's text, project tiles, Now tasks, then the toggles.
 function pagePage(n) {
   let h = header(n);
   if (M.isDatabase(n)) return h + table(n);
   if (n.name === 'Task inbox' || n.name === 'Inbox') return h + inbox();
+  if (n.is === 'day') return h + textArea(n, 'blocks', true);
   if (M.plain(n)) return h + textArea(n, n.name === 'Brain dump' && M.textOf(n.notes) && !M.textOf(n.blocks) ? 'notes' : 'blocks');
-  h += highlights(n);
+  const kidsAll = M.children(n.id).filter(c => c.is !== 'day' && !M.isDatabase(c));
+  let projects = kidsAll.filter(c => M.isProject(c) && c.phase !== 'Cold' && c.phase !== 'Done');
+  projects = [...projects.filter(p => p.star), ...projects.filter(p => !p.star)];
+  const pages = kidsAll.filter(c => !M.isProject(c));
+  const tasks = M.tasksIn(n), open = tasks.filter(t => t.pct < 100);
+  if (M.isProject(n) || open.length) h += highlights(n);
   if (n.pinnedNote) h += `<div class="pin">${ic('pin')}<div class="txt">${md(n.pinnedNote)}</div></div>`;
-  if (M.textOf(n.blocks)) h += textArea(n, 'blocks');
-  const kidsAll = M.children(n.id).filter(c => c.is !== 'day');
-  const projects = kidsAll.filter(c => M.isProject(c) && c.phase !== 'Cold' && c.phase !== 'Done');
-  const pages = kidsAll.filter(c => !M.isProject(c) && !M.isDatabase(c));
-  if (projects.length) h += toggle(n.id + ':projects', 'Projects', projects.length, `<div class="tiles">${projects.map(tile).join('')}</div>`);
-  if (pages.length) h += toggle(n.id + ':pages', 'Pages', pages.length, pages.map(p => placeRow(p, '')).join(''));
-  const tasks = M.tasksIn(n);
-  h += toggle(n.id + ':tasks', 'Tasks', tasks.filter(t => t.pct < 100).length,
-    (M.canWrite(n) ? `<label class="add">${ic('plus')}<input data-addtask="${esc(n.id)}" placeholder=""></label>` : '') + tasks.map(t => taskRow(t)).join(''));
+  if (!M.isProject(n) || M.textOf(n.blocks)) h += textArea(n, 'blocks');
+  if (projects.length) h += `<div class="tiles">${projects.map(tile).join('')}</div>`;
+  const now = M.sortTasks(open.filter(t => t.when === 'Now'));
+  if (now.length) h += toggle(n.id + ':now', 'Now', now.length, now.map(t => taskRow(t)).join(''), 'alarm-clock');
+  if (pages.length) h += toggle(n.id + ':pages', 'Pages', pages.length, pages.map(p => placeRow(p, '')).join(''), 'file-text');
+  h += toggle(n.id + ':tasks', 'Tasks', open.length,
+    (M.canWrite(n) ? `<label class="add">${ic('plus')}<input data-addtask="${esc(n.id)}" placeholder=""></label>` : '') + M.sortTasks(tasks.filter(t => !t.archived && t.pct < 100)).map(t => taskRow(t)).join(''), 'square-check');
   if ((n.resources || []).length) h += toggle(n.id + ':res', 'Resources', n.resources.length,
-    `<div class="res">${n.resources.map(r => r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${ic('link')}<span>${esc(r.name)}</span></a>` : `<div class="rw">${ic('file')}<span>${esc(r.name)}</span></div>`).join('')}</div>`);
-  h += toggle(n.id + ':notes', 'Notes', '', textArea(n, 'notes'));
+    `<div class="res">${n.resources.map(r => r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${ic(r.icon || 'link')}<span>${esc(r.name)}</span></a>` : `<div class="rw">${ic(r.icon || 'file')}<span>${esc(r.name)}</span></div>`).join('')}</div>`, 'book');
+  h += toggle(n.id + ':notes', 'Notes', '', textArea(n, 'notes'), 'notebook-pen');
   // 2.6: shared places have a Chat with the people they're shared with.
   if (M.accessOf(n)) {
     const msgs = M.chatOf(n.id);
@@ -158,12 +212,6 @@ function pagePage(n) {
       <label class="add">${ic('send-horizontal')}<input data-chat="${esc(n.id)}" placeholder=""></label></div>`, 'message-circle');
   }
   return h;
-}
-
-function tile(c) {
-  const open = M.tasksIn(c).filter(t => t.pct < 100).length;
-  const p = M.progressOfPage(c);
-  return `<button class="tl${c.star ? ' star' : ''}" data-page="${esc(c.id)}"><span class="tc">${open || ''}</span>${ic(iconOf(c), c.iconOrange ? 'or' : '')}<b>${esc(c.name)}</b>${p >= 0 ? bar(p) : ic('infinity')}</button>`;
 }
 
 function table(n) {
@@ -175,17 +223,32 @@ function inbox() {
   return `<label class="add">${ic('plus')}<input data-addtask="" placeholder=""></label>` + l.map(t => taskRow(t)).join('');
 }
 
+// ---------- Home (the phone's: pins, then List / Groups / Chips / Tiles, then recents) ----------
+const HOME_VIEWS = [['list', 'List'], ['list-tree', 'Groups'], ['tag', 'Chips'], ['layout-grid', 'Tiles']];
+let homeView = Number(localStorage.getItem('li.homeView') || 3);
 function homePage() {
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><div class="tw"><h1>Home</h1></div></header>`;
+  const vb = `<div class="vbar">${HOME_VIEWS.map(([i, l], k) => `<button class="${k === homeView ? 'on' : ''}" data-hview="${k}" title="${l}">${ic(i)}</button>`).join('')}</div>`;
+  let h = title('Home', M.db.me.owner ? vb : '');
   if (!M.db.me.owner) return h + `<div class="tiles">${M.sharedRoots().map(tile).join('')}</div>`;
+  const home = M.tops().find(t => t.name === 'Home');
+  if (home) {
+    const inboxCount = [...M.db.tasks.values()].filter(t => !t.parent && !t.archived && t.pct < 100 && !t.when).length;
+    h += `<div class="pins">${M.children(home.id).filter(c => c.name !== 'Inbox').map(c => `<button class="pinb" data-page="${esc(c.id)}">${ic(iconOf(c))}<span>${esc(c.name)}</span><em>${M.plain(c) ? '' : openCount(c) || ''}</em></button>`).join('')}
+      <button class="pinb" data-act="taskinbox">${ic('inbox')}<span>Task inbox</span><em>${inboxCount || ''}</em></button></div>`;
+  }
   for (const top of M.tops()) {
+    if (top === home) continue;
     const kids = M.children(top.id).filter(c => c.is !== 'day' && !(M.isProject(c) && (c.phase === 'Cold' || c.phase === 'Done')));
-    h += `<div class="gh">${esc(top.name)}</div><div class="tiles">${kids.map(tile).join('')}</div>`;
+    if (homeView === 0) { h += placeRow(top, ''); continue; }
+    if (homeView === 1) { h += toggle('home:' + top.id, top.name, kids.length, kids.map(c => placeRow(c, '')).join(''), iconOf(top)); continue; }
+    h += `<button class="gh gb" data-page="${esc(top.id)}">${esc(top.name)}</button>`;
+    if (homeView === 2) h += `<div class="chips">${kids.map(c => `<button class="chip" data-page="${esc(c.id)}">${ic(iconOf(c))}${esc(c.name)}${M.plain(c) || !openCount(c) ? '' : `<em>${openCount(c)}</em>`}</button>`).join('')}</div>`;
+    else h += `<div class="tiles small">${kids.map(smallTile).join('')}</div>`;
   }
   // 2.6: the last 5 places opened, edited and created (same lists as the phone).
   const rc = M.recents();
-  for (const [k, title, icon] of [['opened', 'Opened', 'history'], ['edited', 'Edited', 'pen-line'], ['created', 'Created', 'plus']])
-    if (rc[k].length) h += toggle('home:' + k, title, rc[k].length, rc[k].map(p => placeRow(p, '')).join(''), icon);
+  for (const [k, t, icon] of [['opened', 'Opened', 'history'], ['edited', 'Edited', 'pen-line'], ['created', 'Created', 'plus']])
+    if (rc[k].length) h += toggle('home:' + k, t, rc[k].length, rc[k].map(p => placeRow(p, '')).join(''), icon);
   return h;
 }
 
@@ -198,27 +261,147 @@ function tasksPage() {
   else if (quick !== 'All') l = l.filter(t => t.when === quick);
   if (re) l = l.filter(t => re.test(t.name + '\n' + (t.notes || '')) || M.kids(t.id).some(k => re.test(k.name)));
   else l = l.filter(t => t.pct < 100);
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><div class="tw"><h1>Tasks</h1></div></header>`;
+  let h = title('Tasks');
   h += `<div class="chips">${chips.map(c => `<button class="chip${quick === c ? ' on' : ''}" data-quick="${esc(c)}">${c === 'Task inbox' ? ic('inbox') : WHEN_ICON[c] ? ic(WHEN_ICON[c]) : ''}${esc(c)}</button>`).join('')}</div>`;
   h += `<label class="sb${taskQ ? ' has' : ''}">${ic('search')}<input id="tq" placeholder="regex search" value="${esc(taskQ)}"><button class="x" data-act="tqx">${ic('x')}</button></label>`;
   h += `<label class="add">${ic('plus')}<input data-addtask="" placeholder=""></label>`;
   return h + l.map(t => taskRow(t)).join('');
 }
 
+// ---------- Today (the phone's sections in its order) ----------
+const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const isoDay = (d = new Date()) => d.toLocaleDateString('sv');
+function cardValue(h) {
+  const tasks = [...M.db.tasks.values()].filter(t => !t.archived);
+  const w = h.what || 'open';
+  const pctOf = l => l.length ? Math.round(l.reduce((s, t) => s + M.progress(t), 0) / l.length) : -1;
+  if (w === 'weather') { const x = F.weather.now; return x ? { big: x.temp + '°', label: x.high + '° / ' + x.low + '°', icon: x.icon } : { big: '', label: '', icon: 'cloud-sun' }; }
+  if (w === 'progress') { const p = pctOf(tasks); return { big: p < 0 ? '' : p + '%', label: 'progress', icon: p < 0 ? 'infinity' : 'circle-gauge', pct: p < 0 ? null : p }; }
+  if (w === 'doneWeek') { const s = isoDay(new Date(Date.now() - 7 * 864e5)); return { big: String(tasks.filter(t => t.pct >= 100 && t.doneOn && t.doneOn >= s).length), label: 'done this week', icon: 'check' }; }
+  if (w === 'nextDue') {
+    let best = null; for (const t of tasks) if (t.pct < 100 && t.due && (!best || t.due < best)) best = t.due;
+    return { big: best ? Number(best.slice(8, 10)) + '/' + Number(best.slice(5, 7)) : '', label: 'next due', icon: 'calendar-days' };
+  }
+  const ICON = { open: 'square-check', now: 'alarm-clock', countList: 'list', project: 'folder-kanban', countdown: 'hourglass', text: h.icon || 'pen-line' };
+  const v = M.hlValue({ id: '', parents: [], resources: [], highlights: [] }, h);
+  if (w === 'open' || w === 'now' || w === 'countList') {
+    const l = w === 'now' ? tasks.filter(t => t.when === 'Now') : w === 'countList' ? tasks.filter(t => (t.tags || []).includes(h.arg || 'buy')) : tasks;
+    const k = l.filter(t => t.pct < 100).length;
+    return { big: String(k), label: w === 'open' ? 'open tasks' : w === 'now' ? 'for now' : (h.arg || 'buy') + ' list', icon: ICON[w], pct: l.length ? Math.round(100 * (l.length - k) / l.length) : null };
+  }
+  return { ...v, icon: v.icon || ICON[w] || null };
+}
+function todayCards() {
+  let hs = Array.isArray(M.db.cards) && M.db.cards.length === 3 ? M.db.cards : [{ what: 'weather' }, { what: 'now' }, { what: 'nextDue' }];
+  return `<div class="cards">${hs.map(h => {
+    const v = cardValue(h);
+    const top = h.ring && v.pct != null ? `${ring(v.pct, 48)}<span class="grow"></span>` : `<b>${esc(v.big)}</b>`;
+    return `<div class="card${v.warn ? ' warn' : ''}"><div class="ct">${top}${v.icon ? ic(v.icon) : ''}</div><small>${esc(v.label)}</small></div>`;
+  }).join('')}</div>`;
+}
+function weekStrip() {
+  const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+  const d7 = new Date(d0); d7.setDate(d7.getDate() + 7);
+  if (!K.cal.error && !K.cal.loading && (!K.cal.from || K.cal.from > d0 || K.cal.to < d7)) K.load(d0, d7).then(() => { if (view.name === 'today') draw(); });
+  let h = '<div class="week" data-go="calendar">';
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(d0); d.setDate(d.getDate() + i);
+    const evs = K.cal.events.get(K.dayKey(d)) || [];
+    h += `<div class="wd"><b class="${i === 0 ? 'or' : ''}">${d.getDate()}</b><small>${WD[d.getDay()]}</small>${evs.map(e => `<span class="wev">${esc(e.title)}${e.allDay ? '' : ' ' + esc(K.time(e.start))}</span>`).join('')}</div>`;
+  }
+  return h + '</div>';
+}
+function journalNodes() { return [...M.db.pages.values()].filter(n => n.is === 'journal'); }
+function generalJournal() { const js = journalNodes(); return js.find(j => (j.name || '').startsWith('General')) || js[0]; }
+function dayEntry(j, iso) { return j && M.children(j.id).concat([...M.db.pages.values()].filter(n => (n.parents || []).includes(j.id) && n.is === 'day')).find(d => d.is === 'day' && (d.name || '').startsWith(iso)); }
+function newDay(j, iso) { const d = new Date(iso + 'T12:00'); return M.addPage(iso + ' ' + WD[d.getDay()], 'day', j.id); }
+let weatherAsked = false;
 function todayPage() {
-  const now = M.sortTasks([...M.db.tasks.values()].filter(t => t.when === 'Now' && t.pct < 100 && !t.archived && !(t.parent && M.db.tasks.get(t.parent) && M.db.tasks.get(t.parent).when === 'Now')));
-  const hot = [...M.db.pages.values()].filter(n => M.isProject(n) && n.phase === 'Hot');
   const d = new Date();
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><div class="tw"><h1>Today <span style="font-weight:500;color:var(--mu)">${d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'numeric' })}</span></h1></div></header>`;
-  if (hot.length) h += toggle('today:hot', 'Working on', hot.length, `<div class="tiles">${hot.map(tile).join('')}</div>`, 'flame');
-  h += toggle('today:now', 'Now', now.length, now.map(t => taskRow(t)).join(''), 'alarm-clock');
+  const nb = F.neboState();
+  let h = `<header class="tt"><div class="tw"><h1>${d.toLocaleDateString('en-GB', { weekday: 'long' })} <span class="dm">${d.getDate()}/${d.getMonth() + 1}</span></h1></div>
+    <span class="ib${nb === 'problem' ? ' or' : nb === 'ok' ? '' : ' mu'}" title="Nebo">${ic(nb === 'problem' ? 'file-warning' : 'file-check')}</span></header>`;
+  const items = nb === 'none' || !F.feed.today ? [] : F.list(F.feed.today.nebo, 'items');
+  h += items.map(x => `<div class="line${nb === 'problem' ? ' or' : ''}">${ic(nb === 'problem' ? 'file-warning' : 'file-check')}<span>${esc(x)}</span></div>`).join('');
+  if (!F.feed.loaded && !F.feed.error && !F.feed.loading) F.load().then(() => { if (view.name === 'today') draw(); });
+  if (!weatherAsked) { weatherAsked = true; F.loadWeather().then(ch => { if (ch && view.name === 'today') draw(); }); }
+  h += todayCards();
+  h += toggle('today:week', 'This week', '', weekStrip(), 'calendar');
+  const now = M.sortTasks([...M.db.tasks.values()].filter(t => {
+    if (t.archived || t.pct >= 100 || t.when !== 'Now') return false;
+    const p = t.parent && M.db.tasks.get(t.parent);
+    return !p || p.archived || p.pct >= 100 || p.when !== 'Now';
+  }));
+  const nowAll = [...M.db.tasks.values()].filter(t => !t.archived && t.pct < 100 && t.when === 'Now').length;
+  if (now.length) h += toggle('today:now', 'Now', nowAll, now.map(t => taskRow(t)).join(''), 'alarm-clock');
+  const starred = [...M.db.pages.values()].filter(n => n.star && M.isProject(n));
+  if (starred.length) h += toggle('today:working', 'Working on', starred.length, `<div class="tiles">${starred.map(tile).join('')}</div>`, 'star');
+  const f = F.feed.today, mail = F.list(f, 'mail'), pk = F.list(f, 'packages');
+  if (mail.length + pk.length) h += toggle('today:mail', 'New mail', mail.length + pk.length,
+    pk.map(o => feedRow('package', o.item, o.status, o.link)).join('') + mail.map(o => feedRow('mail', o.from, o.gist, o.link)).join(''), 'mail');
+  const ti = isoDay();
+  const forum = F.list(f, 'forum').filter(o => (o.date || '') >= ti);
+  if (forum.length) h += toggle('today:forum', "People's Forum", forum.length, forum.map(forumRow).join(''), 'users');
+  const news = F.list(F.feed.news, 'items');
+  if (news.length) h += toggle('today:news', 'News', news.length, news.map(o => `<div class="news"><b>${esc(o.title)}</b>${o.what ? `<span>${esc(o.what)}</span>` : ''}<div class="src">${F.sources(o).map(s => safeUrl(s.link) ? `<a href="${esc(s.link)}" target="_blank" rel="noopener">${esc(s.name || 'Source')}</a>` : `<u>${esc(s.name || 'Source')}</u>`).join('')}</div></div>`).join(''), 'newspaper');
+  // The day's journal page, written right here.
+  const j = generalJournal();
+  if (j) {
+    const day = dayEntry(j, ti);
+    h += `<div class="jbox"><div class="jh">${ic('notebook-pen')}<b>Journal</b></div>${day ? textArea(day, 'blocks', true) : `<div class="txt lined" data-newday="${esc(j.id)}"><p>&nbsp;</p></div>`}</div>`;
+  }
+  return h;
+}
+const safeUrl = u => typeof u === 'string' && u.startsWith('https://');
+function feedRow(icon, t, sub, link) {
+  const inner = `${ic(icon)}<span class="fc"><b>${esc(t)}</b>${sub ? `<span>${esc(sub)}</span>` : ''}</span>`;
+  return safeUrl(link) ? `<a class="frow" href="${esc(link)}" target="_blank" rel="noopener">${inner}</a>` : `<div class="frow">${inner}</div>`;
+}
+function forumRow(o) {
+  const ds = o.date || '', d = new Date(ds + 'T12:00');
+  const start = (ds + 'T' + (o.start || '00:00')).replace(/[-:]/g, ''), endT = o.end ? (ds + 'T' + o.end).replace(/[-:]/g, '') : null;
+  const fmt = s => s.length >= 13 ? s.slice(0, 13) + '00' : s;
+  const endS = endT ? fmt(endT) : (() => { const e = new Date(ds + 'T' + (o.start || '00:00')); e.setHours(e.getHours() + 2); return e.toLocaleDateString('sv').replace(/-/g, '') + 'T' + String(e.getHours()).padStart(2, '0') + String(e.getMinutes()).padStart(2, '0') + '00'; })();
+  const add = 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + encodeURIComponent(o.title || '') + '&dates=' + fmt(start) + '/' + endS + '&location=' + encodeURIComponent(o.place || '') + '&ctz=America/New_York';
+  const body = `<span class="fd"><small>${WD[d.getDay()] || ''}</small><b>${ds.length >= 10 ? Number(ds.slice(8, 10)) : ''}</b></span><span class="fc"><b>${esc(o.title)}</b><span>${esc((o.start || '') + (o.place ? ' · ' + o.place : ''))}</span></span>`;
+  return `<div class="frow forum">${safeUrl(o.link) ? `<a href="${esc(o.link)}" target="_blank" rel="noopener">${body}</a>` : body}<a class="chip" href="${esc(add)}" target="_blank" rel="noopener">${ic('plus')}Add</a></div>`;
+}
+
+// ---------- Journal (all journals together, by day, newest first) ----------
+let jFilter = null, jQ = '';
+function journalPage() {
+  let h = title('Journal', `<label class="ib" title="Jump to a date">${ic('calendar-search')}<input type="date" id="jdate" class="hid"></label><button class="ib" data-act="jtoday" title="Today's entry">${ic('plus')}</button>`);
+  h += `<label class="sb${jQ ? ' has' : ''}">${ic('search')}<input id="jq" placeholder="regex search" value="${esc(jQ)}"><button class="x" data-act="jqx">${ic('x')}</button></label>`;
+  const js = journalNodes();
+  h += `<div class="chips"><button class="chip${!jFilter ? ' on' : ''}" data-jf="">All</button>${js.map(j => `<button class="chip${jFilter === j.id ? ' on' : ''}" data-jf="${esc(j.id)}">${ic(iconOf(j))}${esc(j.name.replace(/ [Jj]ournal$/, ''))}</button>`).join('')}</div>`;
+  let re = null; if (jQ) { try { re = new RegExp(jQ, 'i'); } catch (e) {} }
+  const byDay = new Map();
+  for (const j of js) {
+    if (jFilter && jFilter !== j.id) continue;
+    for (const d of M.db.pages.values()) {
+      if (d.is !== 'day' || !(d.parents || []).includes(j.id)) continue;
+      const txt = M.textOf(d.blocks);
+      if (!txt.trim() && !(editing && editing.id === d.id)) continue;
+      if (re && !re.test(d.name + '\n' + txt)) continue;
+      const k = (d.name || '').slice(0, 10);
+      if (!byDay.has(k)) byDay.set(k, []);
+      byDay.get(k).push([d, j]);
+    }
+  }
+  let month = null;
+  for (const day of [...byDay.keys()].sort().reverse()) {
+    const m = day.slice(0, 7);
+    if (m !== month) { month = m; h += `<div class="gh">${new Date(m + '-15T12:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}</div>`; }
+    const dt = new Date(day + 'T12:00');
+    h += `<div class="jday" id="jd-${day}"><span class="fd"><b>${dt.getDate()}</b><small>${WD[dt.getDay()]}</small></span><div class="je">${byDay.get(day).map(([d, j]) => `<div class="jent"><small>${ic(iconOf(j))}${esc(j.name)}</small>${textArea(d, 'blocks', editing && editing.id === d.id)}</div>`).join('')}</div></div>`;
+  }
   return h;
 }
 
 // ---------- Note-Inator notes (owner) ----------
 let noteQ = '', noteEdit = false;
 function notesPage() {
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><div class="tw"><h1>Notes</h1></div><button class="ib" data-act="newnote">${ic('plus')}</button></header>`;
+  let h = title('Notes', `<button class="ib" data-act="newnote">${ic('plus')}</button>`);
   h += `<label class="sb${noteQ ? ' has' : ''}">${ic('search')}<input id="nq" placeholder="regex search" value="${esc(noteQ)}"><button class="x" data-act="nqx">${ic('x')}</button></label>`;
   if (!N.notes.loaded) { if (N.notes.error) return h + `<div class="status">${esc(N.notes.error)}</div>`; loadNotes(); return h; }
   let re = null; if (noteQ) { try { re = new RegExp(noteQ, 'i'); } catch (e) {} }
@@ -234,7 +417,7 @@ async function loadNotes() {
 const pngs = new Map();
 function notePage(id) {
   const n = N.notes.list.find(x => x.id === id);
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><button class="ib" data-act="back">${ic('chevron-left')}</button>`;
+  let h = `<header class="tt"><button class="ib" data-act="back">${ic('chevron-left')}</button>`;
   if (!n) { if (!N.notes.loaded && !N.notes.error) loadNotes(); return h + '</header>'; }
   h += `<div class="tw"><input class="ntitle" id="ntitle" value="${esc(n.title)}" placeholder="${esc(N.displayTitle(n))}"></div></header>`;
   if (N.notes.pngs.has(n.id)) {
@@ -251,29 +434,51 @@ async function saveNote(n) {
   draw();
 }
 
-// ---------- Calendar (owner) ----------
-let calWeeks = 10;
+// ---------- Calendar (owner): the Calendar-Inator board ----------
+// Each week a rounded card: day numbers, one line across, a thick line under Saturday and Sunday, events stacked
+// under their day as boxes (title, time under it). Today = a plain orange circle. No weekday letters. Scrolls on.
+let calWeeks = 12;
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 function weekStart(d) { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() - x.getDay()); return x; }
+function evStyle(e) {
+  const c = K.cal.calendars.find(x => x.id === e.cal) || {};
+  const n = (c.summaryOverride || c.summary || '').toLowerCase();
+  if (/holiday/.test(n)) return 'hol';
+  if (n.includes('block')) return 'blk';
+  if (n.includes('appointment') && !n.includes('empty')) return 'apt';
+  if (c.primary) return 'pri';
+  const others = K.cal.calendars.filter(x => { const m = (x.summaryOverride || x.summary || '').toLowerCase(); return !x.primary && !/holiday/.test(m) && !m.includes('block') && !(m.includes('appointment') && !m.includes('empty')); });
+  return 'o' + (Math.max(0, others.findIndex(x => x.id === e.cal)) % 3);
+}
+function compactTime(d, ampm) { const h = d.getHours(), m = d.getMinutes(); return (h % 12 || 12) + (m ? ':' + String(m).padStart(2, '0') : '') + (ampm ? (h < 12 ? ' AM' : ' PM') : ''); }
+function evRange(e) {
+  if (e.allDay) return '';
+  if (e.end <= e.start) return compactTime(e.start, true);
+  const same = (e.start.getHours() < 12) === (e.end.getHours() < 12) && K.dayKey(e.start) === K.dayKey(e.end);
+  return compactTime(e.start, !same) + '–' + compactTime(e.end, true);
+}
 function calendarPage() {
   const first = weekStart(new Date()); first.setDate(first.getDate() - 7);
   const last = new Date(first); last.setDate(last.getDate() + calWeeks * 7);
   if (!K.cal.error && !K.cal.loading && (!K.cal.from || K.cal.from > first || K.cal.to < last)) K.load(first, last).then(() => { if (view.name === 'calendar') draw(); });
-  const today = K.dayKey(new Date());
-  let h = `<header class="tt"><button class="ib" data-act="pane">${ic(paneOpen ? 'panel-left-close' : 'panel-left-open')}</button><div class="tw"><h1>${new Date().toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })}</h1></div>
-    <button class="ib" data-act="caltoday" title="Today">${ic('calendar')}</button><button class="ib" data-act="calpick" title="Calendars">${ic('calendar-check')}</button></header>`;
+  const today = K.dayKey(new Date()), nd = new Date();
+  let h = `<header class="tt calh"><div class="tw"><h1 id="calttl"><span class="yr">${nd.getFullYear()}</span> ${MONTHS[nd.getMonth()]}</h1></div>
+    <button class="ib" data-act="caltoday" title="Today">${ic('calendar')}</button><button class="pill" data-act="calpick">${ic('layers')}<span>Calendars</span></button></header>`;
   if (K.cal.error) h += `<div class="status">${esc(K.cal.error)}</div>`;
-  h += '<div class="cal">';
+  h += '<div class="board">';
   const d = new Date(first);
   for (let w = 0; w < calWeeks; w++) {
-    h += '<div class="wk">';
+    h += `<div class="row" data-m="${d.getFullYear()}-${d.getMonth()}"><div class="nums">`;
+    const cells = [];
     for (let i = 0; i < 7; i++) {
       const k = K.dayKey(d);
-      const evs = K.cal.events.get(k) || [];
-      h += `<div class="day${k === today ? ' today' : ''}${d.getDate() === 1 ? ' first' : ''}" ${k === today ? 'id="caltoday"' : ''}><div class="dn">${d.getDate() === 1 ? d.toLocaleDateString('en-GB', { month: 'short' }) + ' ' : ''}<b>${d.getDate()}</b></div>`
-        + evs.map(e => `<button class="ev" data-ev="${esc(e.cal)}|${esc(e.id)}|${k}">${esc(e.title)}${e.allDay ? '' : ` <small>${esc(K.time(e.start))}</small>`}</button>`).join('') + '</div>';
+      const lab = d.getDate() === 1 ? '1 ' + MON[d.getMonth()] : String(d.getDate());
+      h += `<div class="num${d.getDay() === 0 || d.getDay() === 6 ? ' wk' : ''}" ${k === today ? 'id="caltoday"' : ''}>${k === today ? '<i class="dot"></i>' : esc(lab)}</div>`;
+      cells.push((K.cal.events.get(k) || []).map(e => `<button class="ev ${evStyle(e)}" data-ev="${esc(e.cal)}|${esc(e.id)}|${k}"><span>${esc(e.title)}</span>${e.allDay ? '' : `<small>${esc(evRange(e))}</small>`}</button>`).join(''));
       d.setDate(d.getDate() + 1);
     }
-    h += '</div>';
+    h += `</div><div class="evs">${cells.map(c => `<div class="col">${c}</div>`).join('')}</div></div>`;
   }
   return h + '</div>';
 }
@@ -295,8 +500,20 @@ function calendarsSheet() {
 // Continuous scroll: more weeks when the calendar reaches its end.
 document.addEventListener('scroll', e => {
   const m = e.target;
-  if (view.name === 'calendar' && m.tagName === 'MAIN' && m.scrollTop + m.clientHeight > m.scrollHeight - 300 && !K.cal.loading) { calWeeks += 6; draw(); }
+  if (view.name === 'calendar' && m.tagName === 'MAIN') {
+    calTitle();
+    if (m.scrollTop + m.clientHeight > m.scrollHeight - 300 && !K.cal.loading) { calWeeks += 6; draw(); }
+  }
 }, true);
+function calTitle() {
+  const m = $('main'), t = $('#calttl'); if (!m || !t) return;
+  const top = m.getBoundingClientRect().top + 90;
+  const r = [...document.querySelectorAll('.board .row')].find(x => x.getBoundingClientRect().bottom > top);
+  if (!r) return;
+  const [y, mo] = r.dataset.m.split('-').map(Number);
+  const s = `<span class="yr">${y}</span> ${MONTHS[mo]}`;
+  if (t.innerHTML !== s) t.innerHTML = s;
+}
 
 function draw() {
   const app = $('#app');
@@ -307,6 +524,7 @@ function draw() {
   else if (view.name === 'today') body = todayPage();
   else if (view.name === 'notes') body = notesPage();
   else if (view.name === 'calendar') body = calendarPage();
+  else if (view.name === 'journal') body = journalPage();
   else if (view.name === 'note') body = notePage(view.id);
   else body = homePage();
   app.innerHTML = rail() + `<aside class="pane${paneOpen ? '' : ' off'}">${pane()}</aside><main class="${paneOpen ? '' : 'wide'}"><div class="in">${body}</div></main>`;
@@ -315,6 +533,7 @@ function draw() {
   const ed = $('#ed'); if (ed) { ed.focus(); ed.style.height = Math.max(240, ed.scrollHeight + 10) + 'px'; }
   const ned = $('#ned'); if (ned) { ned.focus(); ned.style.height = Math.max(320, ned.scrollHeight + 10) + 'px'; }
   const pq = $('#pq'); if (pq && document.activeElement !== pq && pq.dataset.focus) pq.focus();
+  if (view.name === 'calendar') calTitle();
 }
 
 // ---------- undo bar ----------
@@ -379,6 +598,7 @@ function isUnder(x, id) { const seen = new Set(); let p = x.parent; while (p && 
 function pageMenu(n) {
   const rows = [['star', n.star ? 'Unstar' : 'Star', 'star'], ['pen-line', 'Rename', 'rename'], ['pin', 'Pinned note', 'pinned'], ['plus', 'New project here', 'newp'], ['file-plus', 'New page here', 'newpage']];
   if (M.isProject(n)) rows.push(['circle-gauge', 'Progress · ' + M.progressLabel(n), 'progress']);
+  rows.push([rings ? 'minus' : 'circle-dashed', rings ? 'Project tiles: bars' : 'Project tiles: rings', 'rings']);
   if (M.db.me.owner && !M.plain(n)) rows.push(['share-2', 'Share' + ((M.db.shares[n.id] || []).length ? ' · ' + M.db.shares[n.id].length : ''), 'share']);
   if (!M.plain(n) && (M.db.me.owner || !M.sharedRoots().includes(n))) rows.push(['trash-2', 'Delete', 'delete']);
   sheet(rows.map(([i, l, v]) => `<button class="row" data-v="${v}">${ic(i)}<span>${esc(l)}</span></button>`).join(''), v => {
@@ -388,6 +608,7 @@ function pageMenu(n) {
     else if (v === 'rename') { const s = prompt('Rename', n.name); if (s && s.trim()) { n.name = s.trim(); M.touchPage(n); toast(n.name, undo); } }
     else if (v === 'pinned') { const s = prompt('Pinned note', n.pinnedNote || ''); if (s != null) { n.pinnedNote = s.trim() || null; M.touchPage(n); toast('Pinned note', undo); } }
     else if (v === 'share') { shareSheet(n); return; }
+    else if (v === 'rings') { rings = !rings; localStorage.setItem('li.rings', rings ? '1' : '0'); }
     else if (v === 'progress') { progressSheet(n); return; }
     else if (v === 'newp' || v === 'newpage') { const s = prompt(v === 'newp' ? 'New project' : 'New page', ''); if (s && s.trim()) { const k = M.addPage(s, v === 'newp' ? 'project' : 'page', n.id); go('page', k.id); } }
     else if (v === 'delete') {
@@ -489,9 +710,16 @@ document.addEventListener('click', e => {
     else if (k === 'nqx') { noteQ = ''; draw(); }
     else if (k === 'caltoday') { const t = $('#caltoday'); if (t) t.scrollIntoView({ block: 'start' }); }
     else if (k === 'calpick') calendarsSheet();
+    else if (k === 'taskinbox') { quick = 'Task inbox'; go('tasks'); }
+    else if (k === 'jqx') { jQ = ''; draw(); }
+    else if (k === 'jtoday') { const j = jFilter ? M.db.pages.get(jFilter) : generalJournal(); if (j) { const iso = isoDay(); const d = dayEntry(j, iso) || newDay(j, iso); editing = { id: d.id, part: 'blocks' }; jQ = ''; after(); const el = document.getElementById('jd-' + iso); if (el) el.scrollIntoView({ block: 'start' }); } }
     else if (k === 'newnote') { const n = N.newNote(); noteEdit = true; go('note', n.id); }
     return;
   }
+  const tr = t.closest('[data-tree]'); if (tr) { const id = tr.dataset.tree; const up = view.name === 'page' ? ancestors(view.id) : new Set(); treeOpen[id] = !(treeOpen[id] || up.has(id)); if (!treeOpen[id]) delete treeOpen[id]; localStorage.setItem('li.tree', JSON.stringify(treeOpen)); $('.pane').innerHTML = pane(); icons(); return; }
+  const hv = t.closest('[data-hview]'); if (hv) { homeView = Number(hv.dataset.hview); localStorage.setItem('li.homeView', String(homeView)); draw(); return; }
+  const jf = t.closest('[data-jf]'); if (jf) { jFilter = jf.dataset.jf || null; draw(); return; }
+  const nd = t.closest('[data-newday]'); if (nd) { const j = M.db.pages.get(nd.dataset.newday); if (j) { const d = newDay(j, isoDay()); editing = { id: d.id, part: 'blocks' }; draw(); } return; }
   const tick = t.closest('[data-tick]');
   if (tick) { const x = M.db.tasks.get(tick.dataset.tick); if (x && taskWritable(x)) { const was = x.pct; M.setPct(x, M.progress(x) >= 100 ? 0 : 100); after(); toast(x.name, () => { M.setPct(x, was); after(); }); } return; }
   const f = t.closest('[data-fold]'); if (f) { const id = f.dataset.fold; collapsed[id] = !collapsed[id]; localStorage.setItem('li.collapsed', JSON.stringify(collapsed)); draw(); return; }
@@ -534,6 +762,7 @@ document.addEventListener('focusout', e => {
     const part = e.target.dataset.part;
     const val = e.target.value;
     editing = null;
+    if (n && n.is === 'day' && !val.trim() && !M.textOf(n[part]).trim()) { M.db.pages.delete(n.id); M.changed('p', n.id); M.reindex(); after(); return; }
     if (n && val !== M.textOf(n[part])) { const was = M.textOf(n[part]); M.setText(n, part, val); after(); toast('Saved', () => { M.setText(n, part, was); after(); }); }
     else draw();
   }
@@ -542,8 +771,16 @@ document.addEventListener('input', e => {
   if (e.target.id === 'pq') { paneQ = e.target.value; const pos = e.target.selectionStart; $('.pane').innerHTML = pane(); icons(); const n = $('#pq'); n.focus(); n.setSelectionRange(pos, pos); }
   if (e.target.id === 'nq') { noteQ = e.target.value; const pos = e.target.selectionStart; draw(); const n = $('#nq'); n.focus(); n.setSelectionRange(pos, pos); }
   if (e.target.id === 'ned') { e.target.style.height = Math.max(320, e.target.scrollHeight + 10) + 'px'; }
+  if (e.target.id === 'jq') { jQ = e.target.value; const pos = e.target.selectionStart; draw(); const n = $('#jq'); n.focus(); n.setSelectionRange(pos, pos); }
   if (e.target.id === 'tq') { taskQ = e.target.value; const pos = e.target.selectionStart; draw(); const n = $('#tq'); n.focus(); n.setSelectionRange(pos, pos); }
   if (e.target.id === 'ed') { e.target.style.height = Math.max(240, e.target.scrollHeight + 10) + 'px'; }
+});
+document.addEventListener('change', e => {
+  if (e.target.id !== 'jdate' || !e.target.value) return;
+  const iso = e.target.value;
+  const days = [...document.querySelectorAll('.jday')].map(x => x.id.slice(3));
+  const best = days.filter(d => d <= iso).sort().pop() || days.sort()[0];
+  const el = best && document.getElementById('jd-' + best); if (el) el.scrollIntoView({ block: 'start' });
 });
 document.addEventListener('keydown', e => {
   const i = e.target.closest && e.target.closest('[data-addtask]');

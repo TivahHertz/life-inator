@@ -4,7 +4,9 @@ export function inline(s) {
   let h = esc(s);
   h = h.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, t, u) => `<a href="${u}" target="_blank" rel="noopener">${t}</a>`);
   h = h.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (m, a, u) => `${a}<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
-  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*]+)\*/g, '$1<i>$2</i>').replace(/__([^_]+)__/g, '<u class="dbl">$1</u>');
+  // Same marks as the phone: <uu>double underline</uu> (= a task), <u>underline</u>, ~~struck~~.
+  h = h.replace(/&lt;uu&gt;(.+?)&lt;\/uu&gt;/g, '<u class="dbl">$1</u>').replace(/&lt;u&gt;(.+?)&lt;\/u&gt;/g, '<u>$1</u>');
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/__([^_]+)__/g, '<b>$1</b>').replace(/~~(.+?)~~/g, '<s>$1</s>').replace(/(^|[^*])\*([^*]+)\*/g, '$1<i>$2</i>');
   h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
   return h;
 }
