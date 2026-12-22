@@ -242,3 +242,7 @@ label.ib{position:relative;cursor:pointer}
 .sw{width:34px;height:34px;border-radius:var(--r);border:1.5px solid var(--ln);display:flex;align-items:center;justify-content:center;color:var(--mu)}
 .sw.on{border:2.5px solid var(--o)}
 .icg{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:8px}.icg .sw{width:auto;height:44px}
+.kcard.task{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;position:relative}
+.kcard .nm{padding:0}.kcard .ksub{position:absolute;top:6px;right:8px;font:500 12px Oxanium;color:var(--mu);font-style:normal}
+.kcard .meta{justify-content:flex-start;max-width:100%}
+.kcol{width:200px}

@@ -5,10 +5,11 @@ import { render as md, toggleLine } from './md.js';
 import * as N from './notes.js';
 import * as K from './calendar.js';
 import * as F from './feeds.js';
+import { CUSTOM_SVG } from './icons.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const ic = (n, cls = '') => `<i data-lucide="${esc(n)}" class="${cls}"></i>`;
+const ic = (n, cls = '') => CUSTOM_SVG[n] ? `<svg class="lucide ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${CUSTOM_SVG[n]}</svg>` : `<i data-lucide="${esc(n)}" class="${cls}"></i>`;
 const CUSTOM = { tasks: 'list-checks', note: 'notebook-pen', pinned: 'pin', 'nebo-ok': 'file-check', 'nebo-problem': 'file-warning' };
 const iconOf = n => n.icon ? (CUSTOM[n.icon] || n.icon) : M.isProject(n) ? 'folder' : n.is === 'journal' ? 'notebook-pen' : 'file-text';
 
@@ -20,6 +21,8 @@ const openToggles = JSON.parse(localStorage.getItem('li.toggles') || '{}');
 const collapsed = JSON.parse(localStorage.getItem('li.collapsed') || '{}');
 let editing = null; // {id, part}
 
+// Task names: her markdown marks shown as marks (bold, italic, strike), never as raw stars.
+function md1(t) { return esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/~~(.+?)~~/g, '<s>$1</s>').replace(/(^|[^*])\*([^*\s][^*]*?)\*/g, '$1<i>$2</i>'); }
 function icons() { if (window.lucide) lucide.createIcons({ attrs: { 'stroke-width': 1.6 } }); }
 
 // ---------- routing ----------
@@ -73,6 +76,10 @@ function errLine(e) {
   return `<div class="status">${esc(e)}</div>`;
 }
 
+// Done tasks stay, faded, until Clear (decision 26, 21 Dec); kept per device like the phone.
+const kept = new Set(JSON.parse(localStorage.getItem('li.kept') || '[]'));
+const showTask = t => t.pct < 100 || kept.has(t.id);
+function keepDone(t) { if (M.progress(t) >= 100) kept.add(t.id); else kept.delete(t.id); localStorage.setItem('li.kept', JSON.stringify([...kept])); }
 function openCount(n) { return M.tasksIn(n).filter(t => t.pct < 100).length; }
 
 // Places list: nested, each place with its own toggle to show what's inside it.
@@ -135,7 +142,7 @@ function circle(t) {
   const bg = p > 0 ? `background:conic-gradient(var(--o) 0 ${p}%,transparent ${p}% 100%)` : '';
   return `<button class="circ" style="${bg}" data-tick="${esc(t.id)}"></button>`;
 }
-const WHEN_ICON = { Now: 'alarm-clock', Week: 'calendar-days', Month: 'calendar-range', Semester: 'calendar-fold', Year: 'calendar', Pool: 'waves', 'Stand-by': 'circle-pause' };
+const WHEN_ICON = { Now: 'alarm-clock', Week: 'cal-w', Month: 'cal-m', Semester: 'cal-s', Year: 'cal-y', Pool: 'waves', 'Stand-by': 'circle-pause' };
 
 function taskRow(t, depth = 0, showPlace = true) {
   const k = M.kids(t.id);
@@ -146,7 +153,7 @@ function taskRow(t, depth = 0, showPlace = true) {
   if (t.notes) meta.push(`<span class="chip">${ic('notebook-text')}</span>`);
   let h = `<div class="task${M.progress(t) >= 100 ? ' done' : ''}" data-droptask="${esc(t.id)}">
     <span class="tv">${k.length ? `<button data-fold="${esc(t.id)}">${ic(open ? 'chevron-down' : 'chevron-right')}</button>` : ''}</span>
-    ${circle(t)}<span class="nm" data-task="${esc(t.id)}">${t.pinned ? ic('pin') + ' ' : ''}${esc(t.name)}</span><span class="meta">${meta.join('')}</span></div>`;
+    ${circle(t)}<span class="nm" data-task="${esc(t.id)}">${t.pinned ? ic('pin') + ' ' : ''}${md1(t.name)}</span><span class="meta">${meta.join('')}</span></div>`;
   if (k.length && open) h += `<div class="kids">${k.map(x => taskRow(x, depth + 1, false)).join('')}</div>`;
   return h;
 }
@@ -221,7 +228,7 @@ function pagePage(n) {
   if (now.length) h += toggle(n.id + ':now', 'Now', now.length, now.map(t => taskRow(t)).join(''), 'alarm-clock');
   if (pages.length) h += toggle(n.id + ':pages', 'Pages', pages.length, pages.map(p => placeRow(p, '')).join(''), 'file-text');
   h += toggle(n.id + ':tasks', 'Tasks', open.length,
-    (M.canWrite(n) ? `<label class="add">${ic('plus')}<input data-addtask="${esc(n.id)}" placeholder=""></label>` : '') + M.sortTasks(tasks.filter(t => !t.archived && t.pct < 100)).map(t => taskRow(t)).join(''), 'square-check');
+    (M.canWrite(n) ? `<label class="add">${ic('plus')}<input data-addtask="${esc(n.id)}" placeholder=""></label>` : '') + M.sortTasks(tasks.filter(t => !t.archived && showTask(t))).map(t => taskRow(t)).join(''), 'square-check');
   if ((n.resources || []).length) h += toggle(n.id + ':res', 'Resources', n.resources.length,
     `<div class="res">${n.resources.map(r => r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${ic(r.icon || 'link')}<span>${esc(r.name)}</span></a>` : `<div class="rw">${ic(r.icon || 'file')}<span>${esc(r.name)}</span></div>`).join('')}</div>`, 'book');
   h += toggle(n.id + ':notes', 'Notes', '', textArea(n, 'notes'), 'notebook-pen');
@@ -832,7 +839,7 @@ function dragList(box, rowSel, moved) {
 const GROUPS = [['none', 'No groups', 'list'], ['when', 'When', 'alarm-clock'], ['projects', 'Projects', 'folder'], ['where', 'Where', 'map-pin'], ['importance', 'Importance', 'siren'], ['category', 'Category', 'shapes'], ['state', 'State', 'circle-dashed'], ['due', 'Due date', 'calendar-clock'], ['tags', 'Tags', 'tag']];
 const SORTS = [['mine', 'My order', 'grip-vertical'], ['name', 'Name', 'arrow-down-a-z'], ['due', 'Due date', 'calendar-clock'], ['progress', 'Progress', 'circle-dashed']];
 const ASSIGN = [['project', 'Project', 'folder'], ['when', 'When', 'alarm-clock'], ['where', 'Where', 'map-pin'], ['importance', 'Importance', 'siren'], ['tags', 'Tags', 'tag'], ['due', 'Due date', 'calendar-clock']];
-const WHERE_ICON = { Lounge: 'armchair', Active: 'footprints', Outside: 'trees' };
+const WHERE_ICON = { Lounge: 'armchair', Active: 'footprints', Outside: 'towers' };
 const IMP_ICON = { Urgent: 'siren', Someday: 'hourglass', Whenever: 'snail' };
 let tasksKanban = localStorage.getItem('li.tkanban') === '1';
 let tGroup = localStorage.getItem('li.tgroup') || 'when', tSort = localStorage.getItem('li.tsort') || 'mine';
@@ -901,10 +908,10 @@ function groupHead(g) {
 function tasksPage() {
   let re = null;
   if (taskQ) { try { re = new RegExp(taskQ, 'i'); } catch (e) {} }
-  const top = `<div class="hdr2"><button class="ib" data-act="tview" title="${tasksKanban ? 'Kanban' : 'List'}">${ic(tasksKanban ? 'columns-3' : 'list')}</button><button class="ib${assignF ? ' on' : ''}" data-act="tassign" title="Assign">${ic('folder-input')}</button><button class="ib" data-act="tgroup" title="Group">${ic('layers')}</button><button class="ib" data-act="tsort" title="Sort">${ic('arrow-up-down')}</button><button class="ib" data-act="tnew" title="New task">${ic('plus')}</button><button class="ib" data-act="tundo" title="Undo">${ic('undo-2')}</button></div>`;
+  const top = `<div class="hdr2"><button class="ib" data-act="tview" title="${tasksKanban ? 'Kanban' : 'List'}">${ic(tasksKanban ? 'columns-3' : 'list')}</button><button class="ib${assignF ? ' on' : ''}" data-act="tassign" title="Assign">${ic('folder-input')}</button><button class="ib" data-act="tgroup" title="Group">${ic('layers')}</button><button class="ib" data-act="tsort" title="Sort">${ic('arrow-up-down')}</button><button class="ib" data-act="tnew" title="New task">${ic('plus')}</button><button class="ib" data-act="tundo" title="Undo">${ic('undo-2')}</button>${kept.size ? `<button class="ib" data-act="tclear" title="Clear done">${ic('list-x')}</button>` : ''}</div>`;
   let h = title('Tasks', top);
   h += `<label class="sb${taskQ ? ' has' : ''}">${ic('search')}<input id="tq" placeholder="regex search" value="${esc(taskQ)}"><button class="x" data-act="tqx">${ic('x')}</button></label>`;
-  const base = [...M.db.tasks.values()].filter(t => !t.parent && !t.archived && (re ? re.test(t.name + '\n' + (t.notes || '')) || M.kids(t.id).some(k => re.test(k.name)) : t.pct < 100));
+  const base = [...M.db.tasks.values()].filter(t => !t.parent && !t.archived && (re ? re.test(t.name + '\n' + (t.notes || '')) || M.kids(t.id).some(k => re.test(k.name)) : showTask(t)));
   if (assignF) return h + assignView(base);
   const chips = ['All', 'Task inbox', 'Now', 'Week', 'Month', 'Pool'];
   h += `<div class="chips">${chips.map(c => `<button class="chip${quick === c ? ' on' : ''}" data-quick="${esc(c)}">${c === 'Task inbox' ? ic('inbox') : WHEN_ICON[c] ? ic(WHEN_ICON[c]) : ''}${esc(c)}</button>`).join('')}</div>`;
@@ -914,7 +921,7 @@ function tasksPage() {
   h += `<label class="add">${ic('plus')}<input data-addtask="" placeholder=""></label>`;
   const gs = groupsOf(l);
   if (tasksKanban) {
-    return h + `<div class="kanban">${gs.map(g => { const [i, nm] = groupHead(g); const tl = sortList(inGroup(l, g)); return `<div class="kcol" data-dropg="${esc(g == null ? '' : g)}"><div class="kh">${ic(i)}<b>${esc(nm)}</b><em>${tl.length || ''}</em></div>${tl.map(t => `<div class="kcard">${taskRow(t)}</div>`).join('')}</div>`; }).join('')}</div>`;
+    return h + `<div class="kanban">${gs.map(g => { const [i, nm] = groupHead(g); const tl = sortList(inGroup(l, g)); return `<div class="kcol" data-dropg="${esc(g == null ? '' : g)}"><div class="kh">${ic(i)}<b>${esc(nm)}</b><em>${tl.length || ''}</em></div>${tl.map(kCard).join('')}</div>`; }).join('')}</div>`;
   }
   for (const g of gs) {
     const tl = sortList(inGroup(l, g));
@@ -925,6 +932,15 @@ function tasksPage() {
     h += `<div class="tgrp" data-dropg="${esc(g == null ? '' : g)}"><button class="sh" data-toggle="${esc(key)}">${ic(open ? 'chevron-down' : 'chevron-right', 'cv')}${ic(i)}<h2>${esc(nm)}</h2><em>${tl.length || ''}</em></button>${open ? tl.map(t => taskRow(t)).join('') : ''}</div>`;
   }
   return h;
+}
+// Kanban cards: the task's progress bar (the one place tasks get a bar), fields under the name (371B, 294).
+function kCard(t) {
+  const meta = [];
+  if (t.when && tGroup !== 'when') meta.push(`<span class="chip">${ic(WHEN_ICON[t.when] || 'clock')}${esc(t.when)}</span>`);
+  for (const p of (t.places || []).slice(0, 1)) { const n = M.db.pages.get(p); if (n) meta.push(`<span class="chip">${ic(iconOf(n))}${esc(n.name)}</span>`); }
+  if (t.notes) meta.push(`<span class="chip">${ic('notebook-text')}</span>`);
+  const k = M.kids(t.id).filter(x => x.pct < 100).length;
+  return `<div class="kcard task${M.progress(t) >= 100 ? ' done' : ''}" data-droptask="${esc(t.id)}"><span class="nm" data-task="${esc(t.id)}">${t.pinned ? ic('pin') + ' ' : ''}${md1(t.name)}</span>${k ? `<em class="ksub">${k}</em>` : ''}${bar(M.progress(t))}${meta.length ? `<div class="meta">${meta.join('')}</div>` : ''}</div>`;
 }
 function assignView(base) {
   const f = assignF;
@@ -1042,11 +1058,12 @@ function pickState(t) {
 }
 
 function taskMenu(t) {
-  const rows = [['alarm-clock', 'Now', 'when:Now'], ['calendar-days', 'Week', 'when:Week'], ['calendar-range', 'Month', 'when:Month'], ['circle-pause', 'Stand-by', 'when:Stand-by'], ['inbox', 'Task inbox', 'when:'],
+  const rows = [['circle-dashed', 'State · ' + M.STATES[Math.min(4, Math.round(M.progress(t) / 25))], 'state'], ...M.WHEN.map(w => [WHEN_ICON[w], w, 'when:' + w]), ['inbox', 'Task inbox', 'when:'],
     ['pin', t.pinned ? 'Unpin' : 'Pin', 'pin'], ['notebook-text', 'Note', 'note'], ['pen-line', 'Rename', 'rename'], ['plus', 'Add subtask', 'sub'], ['archive', 'Archive', 'archive'], ['trash-2', 'Delete', 'delete']];
   sheet(`<div class="gh">${esc(t.name)}</div>` + rows.map(([i, l, v]) => `<button class="row" data-v="${v}">${ic(i)}<span>${esc(l)}</span></button>`).join(''), v => {
     const snap = JSON.stringify(t);
     const undo = () => { Object.assign(t, JSON.parse(snap)); M.db.tasks.set(t.id, t); M.touchTask(t); after(); };
+    if (v === 'state') { pickState(t); return; }
     if (v.startsWith('when:')) { t.when = v.slice(5) || null; M.touchTask(t); toast(t.name + ': ' + (t.when || 'Task inbox'), undo); }
     else if (v === 'pin') { t.pinned = !t.pinned; M.touchTask(t); toast(t.name, undo); }
     else if (v === 'note') { const s = prompt('Note', t.notes || ''); if (s != null) { t.notes = s.trim() || null; M.touchTask(t); toast('Note saved', undo); } }
@@ -1206,6 +1223,7 @@ document.addEventListener('click', e => {
     else if (k === 'tgroup') groupSheet();
     else if (k === 'tsort') sortSheet();
     else if (k === 'tnew') { const i = document.querySelector('[data-addtask]'); if (i) i.focus(); }
+    else if (k === 'tclear') { kept.clear(); localStorage.setItem('li.kept', '[]'); draw(); }
     else if (k === 'tundo') { if (lastUndo) { const u = lastUndo; lastUndo = null; u(); after(); } }
     else if (k === 'pqx') { paneQ = ''; draw(); }
     else if (k === 'tqx') { taskQ = ''; draw(); }
@@ -1226,7 +1244,7 @@ document.addEventListener('click', e => {
   const jf = t.closest('[data-jf]'); if (jf) { jFilter = jf.dataset.jf || null; draw(); return; }
   const nd = t.closest('[data-newday]'); if (nd) { const j = M.db.pages.get(nd.dataset.newday); if (j) { const d = newDay(j, isoDay()); editing = { id: d.id, part: 'blocks' }; draw(); } return; }
   const tick = t.closest('[data-tick]');
-  if (tick) { const x = M.db.tasks.get(tick.dataset.tick); if (x && taskWritable(x)) { const was = x.pct; M.setPct(x, M.progress(x) >= 100 ? 0 : 100); after(); toast(x.name, () => { M.setPct(x, was); after(); }); } return; }
+  if (tick) { const x = M.db.tasks.get(tick.dataset.tick); if (x && taskWritable(x)) { const was = x.pct; M.setPct(x, M.progress(x) >= 100 ? 0 : 100); keepDone(x); after(); toast(x.name, () => { M.setPct(x, was); after(); }); } return; }
   const f = t.closest('[data-fold]'); if (f) { const id = f.dataset.fold; collapsed[id] = !collapsed[id]; localStorage.setItem('li.collapsed', JSON.stringify(collapsed)); draw(); return; }
   const tg = t.closest('[data-toggle]'); if (tg) { const k = tg.dataset.toggle; openToggles[k] = openToggles[k] === false; localStorage.setItem('li.toggles', JSON.stringify(openToggles)); draw(); return; }
   const q = t.closest('[data-quick]'); if (q) { quick = q.dataset.quick; draw(); return; }
