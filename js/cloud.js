@@ -1,12 +1,20 @@
-// Sync with the same Firestore collection the Android app uses ("life": p_<page>, t_<task>, c_today).
-// Each document: k (kind), j (item JSON), u (changed on a device, ms), d (taken out), t (server time).
-import { CLIENT_ID, PROJECT } from './config.js';
-import { db, dirty, reindex } from './model.js';
+// Sync with the same Firestore collection the Android app uses ("life": p_<page>, t_<task>, m_<chat message>,
+// c_today, c_share, c_recent). Each document: k (kind), j (item JSON), u (changed on a device, ms), d (taken out),
+// t (server time), and on shared items r / w (who may read / change) and sr (the shared place's document).
+//
+// Two ways in (2.6):
+//  - The owner (her Google email): a Google token with Firestore + Drive access, sees and changes everything.
+//  - Anyone else (Kristy): a Firebase sign-in; the Firestore rules let them read the documents whose r has their
+//    email and change the ones whose w has it. They see only the places shared with them.
+import { CLIENT_ID, API_KEY, PROJECT, OWNER_HASH } from './config.js';
+import { db, dirty, reindex, access, safeId, mergeRecent } from './model.js';
 
 const DOCS = `projects/${PROJECT}/databases/(default)/documents`;
 const BASE = `https://firestore.googleapis.com/v1/${DOCS}`;
-const SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/drive';
-let token = null, tokenAt = 0, client = null;
+const BASIC = 'openid email profile';
+const OWNER_SCOPE = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar.readonly';
+let token = null, tokenAt = 0;          // owner: Google access token; guest: Firebase ID token
+let refresh = null;                       // guest: Firebase refresh token
 
 export const state = { status: 'idle', error: null, last: 0 };
 
@@ -14,25 +22,72 @@ function waitForGis() {
   return new Promise(res => { const t = setInterval(() => { if (window.google && google.accounts && google.accounts.oauth2) { clearInterval(t); res(); } }, 100); });
 }
 
-/** Asks Google for a token; interactive the first time (button tap), silent after. */
+function googleToken(scope, prompt) {
+  return new Promise((res, rej) => {
+    const c = google.accounts.oauth2.initTokenClient({
+      client_id: CLIENT_ID, scope,
+      callback: r => r.error ? rej(new Error(r.error)) : res(r.access_token),
+      error_callback: e => rej(new Error(e.type || 'sign-in')),
+    });
+    c.requestAccessToken({ prompt });
+  });
+}
+
+async function sha256(s) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+/** The button: who is this? Then the owner's full access, or a Firebase sign-in for someone she shares with. */
 export async function signIn(interactive) {
   if (!CLIENT_ID) throw new Error('setup');
   await waitForGis();
-  return new Promise((res, rej) => {
-    client = google.accounts.oauth2.initTokenClient({
-      client_id: CLIENT_ID, scope: SCOPE,
-      callback: r => { if (r.error) { rej(new Error(r.error)); return; } token = r.access_token; tokenAt = Date.now(); localStorage.setItem('li.signed', '1'); res(token); },
-      error_callback: e => rej(new Error(e.type || 'sign-in')),
-    });
-    client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
-  });
+  const saved = JSON.parse(localStorage.getItem('li.me') || 'null');
+  if (!interactive && saved && !saved.owner) return guestRefresh(saved);
+  const basic = await googleToken(saved && saved.owner ? BASIC + ' ' + OWNER_SCOPE : BASIC, interactive ? 'select_account' : '');
+  const me = await (await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + basic } })).json();
+  const email = String(me.email || '').toLowerCase();
+  const owner = (await sha256(email)) === OWNER_HASH;
+  db.me = { email, name: me.given_name || me.name || email, owner };
+  if (owner) {
+    token = saved && saved.owner && !interactive ? basic : await googleToken(BASIC + ' ' + OWNER_SCOPE, interactive ? 'consent' : '');
+    tokenAt = Date.now();
+  } else {
+    if (!API_KEY) throw new Error('setup');
+    const r = await (await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=${API_KEY}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ postBody: `access_token=${basic}&providerId=google.com`, requestUri: location.origin, returnSecureToken: true }),
+    })).json();
+    if (!r.idToken) throw new Error((r.error && r.error.message) || 'sign-in');
+    token = r.idToken; tokenAt = Date.now(); refresh = r.refreshToken;
+    localStorage.setItem('li.refresh', refresh);
+  }
+  localStorage.setItem('li.me', JSON.stringify(db.me));
+  localStorage.setItem('li.signed', '1');
+  return token;
 }
+
+async function guestRefresh(saved) {
+  db.me = saved;
+  refresh = refresh || localStorage.getItem('li.refresh');
+  if (!refresh) throw new Error('sign-in');
+  const r = await (await fetch(`https://securetoken.googleapis.com/v1/token?key=${API_KEY}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(refresh),
+  })).json();
+  if (!r.id_token) throw new Error('sign-in');
+  token = r.id_token; tokenAt = Date.now(); refresh = r.refresh_token; localStorage.setItem('li.refresh', refresh);
+  return token;
+}
+
 export function signedBefore() { return localStorage.getItem('li.signed') === '1'; }
+export function restoreMe() { const s = JSON.parse(localStorage.getItem('li.me') || 'null'); if (s) db.me = s; return s; }
+export function signOut() { ['li.me', 'li.signed', 'li.refresh'].forEach(k => localStorage.removeItem(k)); token = null; }
 
 async function tok() {
   if (token && Date.now() - tokenAt < 50 * 60 * 1000) return token;
   return signIn(false);
 }
+export async function driveToken() { return db.me.owner ? tok() : null; }
 
 async function call(method, url, body) {
   for (let i = 0; i < 2; i++) {
@@ -53,10 +108,14 @@ async function kvSet(k, v) { const d = await idb(); return new Promise(res => { 
 export async function loadLocal() {
   try {
     const s = await kvGet('data');
-    if (!s) return false;
+    if (!s || (s.who && s.who !== db.me.email)) return false;
     db.pages = new Map(s.pages.map(n => [n.id, n]));
     db.tasks = new Map(s.tasks.map(t => [t.id, t]));
     db.cards = s.cards || null;
+    db.shares = s.shares || {}; db.sharesAt = s.sharesAt || 0;
+    db.chat = new Map((s.chat || []).map(m => [m.id, m]));
+    db.recent = s.recent || []; db.recentAt = s.recentAt || 0;
+    db.acc = new Map(s.acc || []);
     for (const k of s.dirty || []) dirty.add(k);
     state.pulled = s.pulled || '1970-01-01T00:00:00Z';
     reindex();
@@ -64,7 +123,55 @@ export async function loadLocal() {
   } catch (e) { return false; }
 }
 export async function saveLocal() {
-  await kvSet('data', { pages: [...db.pages.values()], tasks: [...db.tasks.values()], cards: db.cards, dirty: [...dirty], pulled: state.pulled || '1970-01-01T00:00:00Z' });
+  await kvSet('data', {
+    who: db.me.email, pages: [...db.pages.values()], tasks: [...db.tasks.values()], cards: db.cards, shares: db.shares, sharesAt: db.sharesAt,
+    chat: [...db.chat.values()], recent: db.recent, recentAt: db.recentAt, acc: [...db.acc.entries()], dirty: [...dirty], pulled: state.pulled || '1970-01-01T00:00:00Z',
+  });
+}
+
+// ---------- documents ----------
+const arr = f => (f && f.arrayValue && f.arrayValue.values || []).map(v => v.stringValue);
+const listField = l => ({ arrayValue: { values: l.map(s => ({ stringValue: s })) } });
+const strip = o => { const x = { ...o }; delete x.updated; return x; };
+
+/** Puts one cloud document in. Returns true when something changed here. */
+function takeIn(doc) {
+  const f = doc.fields || {}, keyName = doc.name.slice(doc.name.lastIndexOf('/') + 1);
+  const kind = f.k && f.k.stringValue, del = f.d && f.d.booleanValue, u = Number(f.u && f.u.integerValue || 0);
+  const json = f.j && f.j.stringValue;
+  if (kind === 'c') { if (!del && json) db.cards = JSON.parse(json); return true; }
+  if (kind === 's') { if (!del && json && !dirty.has('s:share')) { db.shares = JSON.parse(json); db.sharesAt = u; } return true; }
+  if (kind === 'o') { if (!del && json) mergeRecent(JSON.parse(json)); return true; }
+  const map = kind === 'p' ? db.pages : kind === 't' ? db.tasks : kind === 'm' ? db.chat : null;
+  if (!map) return false;
+  const id = keyName.slice(2);
+  const mine = map.get(id) || [...map.values()].find(x => safeId(x.id) === id);
+  const realId = mine ? mine.id : json ? JSON.parse(json).id : id;
+  const dk = kind + ':' + realId;
+  if (f.r) db.acc.set(dk, { r: arr(f.r), w: arr(f.w), sr: f.sr && f.sr.stringValue || null });
+  if (mine && dirty.has(dk) && (mine.updated || mine.at || 0) > u) return false; // mine is newer: pushed below
+  if (del) { if (mine) map.delete(mine.id); }
+  else if (json) { const item = JSON.parse(json); if (kind !== 'm') item.updated = u; map.set(item.id, item); }
+  dirty.delete(dk);
+  return true;
+}
+
+function writeOf(dk, acc) {
+  const kind = dk[0], id = dk.slice(2);
+  let item = null, key;
+  if (kind === 's') { key = 'c_share'; item = db.shares; }
+  else if (kind === 'o') { key = 'c_recent'; item = db.recent; }
+  else {
+    const map = kind === 'p' ? db.pages : kind === 't' ? db.tasks : db.chat;
+    item = map.get(id) || null;
+    key = `${kind}_${safeId(id)}`;
+  }
+  const u = kind === 's' ? db.sharesAt : kind === 'o' ? db.recentAt : item ? item.updated || item.at || Date.now() : Date.now();
+  const fields = { k: { stringValue: kind }, u: { integerValue: String(u || Date.now()) }, d: { booleanValue: !item } };
+  if (item) fields.j = { stringValue: JSON.stringify(Array.isArray(item) || kind === 's' ? item : strip(item)) };
+  const a = acc(dk);
+  if (a && a.r.length) { fields.r = listField(a.r); fields.w = listField(a.w); if (a.sr) fields.sr = { stringValue: a.sr }; }
+  return { update: { name: `${DOCS}/life/${key}`, fields }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] };
 }
 
 // ---------- sync ----------
@@ -72,38 +179,49 @@ let running = false;
 export async function sync() {
   if (running) return; running = true; state.status = 'syncing';
   try {
-    const since = state.pulled || '1970-01-01T00:00:00Z';
-    const q = { structuredQuery: { from: [{ collectionId: 'life' }], where: { fieldFilter: { field: { fieldPath: 't' }, op: 'GREATER_THAN', value: { timestampValue: since } } }, orderBy: [{ field: { fieldPath: 't' }, direction: 'ASCENDING' }] } };
-    const res = await call('POST', BASE + ':runQuery', q);
-    let newest = since, any = false;
-    for (const r of res) {
-      const doc = r.document; if (!doc) continue;
-      const f = doc.fields || {}, keyName = doc.name.slice(doc.name.lastIndexOf('/') + 1);
-      const t = f.t && f.t.timestampValue; if (t && t > newest) newest = t;
-      const kind = f.k && f.k.stringValue, del = f.d && f.d.booleanValue, u = Number(f.u && f.u.integerValue || 0);
-      const json = f.j && f.j.stringValue;
-      const id = keyName.slice(2);
-      const map = kind === 'p' ? db.pages : kind === 't' ? db.tasks : null;
-      if (kind === 'c') { if (!del && json) db.cards = JSON.parse(json); continue; }
-      if (!map) continue;
-      const mine = [...map.values()].find(x => safe(x.id) === id);
-      const dk = kind + ':' + (mine ? mine.id : id);
-      if (mine && dirty.has(dk) && (mine.updated || 0) > u) continue; // mine is newer: pushed below
-      if (del) { if (mine) map.delete(mine.id); }
-      else { const item = JSON.parse(json); item.updated = u; map.set(item.id, item); }
-      dirty.delete(dk); any = true;
+    let any = false;
+    if (db.me.owner) {
+      const since = state.pulled || '1970-01-01T00:00:00Z';
+      const q = { structuredQuery: { from: [{ collectionId: 'life' }], where: { fieldFilter: { field: { fieldPath: 't' }, op: 'GREATER_THAN', value: { timestampValue: since } } }, orderBy: [{ field: { fieldPath: 't' }, direction: 'ASCENDING' }] } };
+      const res = await call('POST', BASE + ':runQuery', q);
+      let newest = since;
+      for (const r of res) {
+        const doc = r.document; if (!doc) continue;
+        const t = doc.fields && doc.fields.t && doc.fields.t.timestampValue; if (t && t > newest) newest = t;
+        if (takeIn(doc)) any = true;
+      }
+      state.pulled = newest;
+    } else {
+      // Everything shared with this person, every time (it's small; no index needed).
+      const q = { structuredQuery: { from: [{ collectionId: 'life' }], where: { fieldFilter: { field: { fieldPath: 'r' }, op: 'ARRAY_CONTAINS', value: { stringValue: db.me.email } } } } };
+      const res = await call('POST', BASE + ':runQuery', q);
+      const seen = new Set();
+      for (const r of res) {
+        const doc = r.document; if (!doc) continue;
+        const f = doc.fields || {};
+        if (f.j && f.j.stringValue) { try { seen.add((f.k.stringValue) + ':' + JSON.parse(f.j.stringValue).id); } catch (e) {} }
+        if (takeIn(doc)) any = true;
+      }
+      // What was unshared since: gone from here (unless changed here and not pushed yet).
+      for (const [kind, map] of [['p', db.pages], ['t', db.tasks], ['m', db.chat]])
+        for (const id of [...map.keys()]) if (!seen.has(kind + ':' + id) && !dirty.has(kind + ':' + id)) { map.delete(id); any = true; }
     }
-    state.pulled = newest;
     if (any) reindex();
-    // push
+    // Push.
+    const acc = db.me.owner ? (() => {
+      const a = access();
+      return dk => {
+        const kind = dk[0], id = dk.slice(2);
+        if (kind === 'p') return a.nodes.get(id);
+        if (kind === 't') return a.tasks.get(id);
+        if (kind === 'm') { const m = db.chat.get(id); return m && a.nodes.get(m.page); }
+        return null;
+      };
+    })() : dk => db.acc.get(dk);
     const writes = [];
     for (const dk of [...dirty]) {
-      const kind = dk[0], id = dk.slice(2);
-      const map = kind === 'p' ? db.pages : db.tasks;
-      const item = map.get(id);
-      const fields = { k: { stringValue: kind }, u: { integerValue: String(item ? item.updated || Date.now() : Date.now()) }, d: { booleanValue: !item } };
-      if (item) fields.j = { stringValue: JSON.stringify(item) };
-      writes.push({ update: { name: `${DOCS}/life/${kind}_${safe(id)}`, fields }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] });
+      if (!db.me.owner && (dk[0] === 's' || dk[0] === 'o')) continue;
+      writes.push(writeOf(dk, acc));
     }
     for (let i = 0; i < writes.length; i += 400) await call('POST', BASE + ':commit', { writes: writes.slice(i, i + 400) });
     dirty.clear();
@@ -116,4 +234,3 @@ export async function sync() {
     throw e;
   } finally { running = false; }
 }
-function safe(id) { return String(id).replace(/\//g, '_'); }

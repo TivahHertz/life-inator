@@ -88,15 +88,14 @@ export function hlValue(n, h) {
   const tasks = tasksIn(n);
   const w = h.what || 'open';
   if (w === 'progress') {
-    const all = [...tasks];
-    for (const ch of children(n.id)) if (isProject(ch)) for (const t of tasksIn(ch)) if (!all.includes(t)) all.push(t);
-    const p = progressOf(all);
-    return { big: p < 0 ? '' : p + '%', label: 'progress', icon: p < 0 ? 'infinity' : null, pct: p < 0 ? null : p };
+    const p = progressOfPage(n);
+    return { big: p < 0 ? '' : p + '%', label: progressLabel(n), icon: p < 0 ? 'infinity' : null, pct: p < 0 ? null : p };
   }
+  if (w === 'countdown') return countdown(h);
   if (w === 'project') {
     const pn = h.arg && db.pages.get(h.arg);
     if (!pn) return { big: '', label: 'project' };
-    const p = progressOf(tasksIn(pn));
+    const p = progressOfPage(pn);
     return { big: p < 0 ? '' : p + '%', label: pn.name, icon: p < 0 ? 'infinity' : null, pct: p < 0 ? null : p };
   }
   if (w === 'open') {
@@ -104,8 +103,9 @@ export function hlValue(n, h) {
     return { big: String(k), label: 'open tasks', pct: all ? Math.round(100 * (all - k) / all) : null };
   }
   if (w === 'projects' || w === 'pages') {
-    const k = children(n.id).filter(c => isProject(c) === (w === 'projects') && c.is !== 'day').length;
-    return { big: String(k), label: w };
+    const l = children(n.id).filter(c => isProject(c) === (w === 'projects') && c.is !== 'day');
+    const ps = w === 'projects' ? l.map(c => progressOfPage(c)).filter(p => p >= 0) : [];
+    return { big: String(l.length), label: w, pct: ps.length ? Math.round(ps.reduce((a, b) => a + b, 0) / ps.length) : null };
   }
   if (w === 'resources') return { big: String((n.resources || []).length), label: 'resources' };
   if (w === 'mostTasks') {
@@ -140,16 +140,22 @@ export function onChange(f) { listeners.push(f); }
 export function changed(kind, id) { dirty.add(kind + ':' + id); for (const f of listeners) f(); }
 
 export function touchPage(n) { n.updated = Date.now(); changed('p', n.id); }
+export function touchShares() { db.sharesAt = Date.now(); changed('s', 'share'); }
 export function touchTask(t) { t.updated = Date.now(); changed('t', t.id); }
 export function setPct(t, p) { t.pct = Math.max(0, Math.min(100, p)); t.doneOn = t.pct >= 100 ? new Date().toLocaleDateString('sv') : null; touchTask(t); }
 export function addTask(name, parent, place) {
   const t = { id: uid(), name: name.trim(), parent: parent || null, pct: 0, tags: [], sections: [], places: place ? [place] : [], created: Date.now(), updated: Date.now(), archived: false, pinned: false, order: 0 };
-  db.tasks.set(t.id, t); changed('t', t.id); return t;
+  db.tasks.set(t.id, t);
+  if (!db.me.owner) { const a = db.acc.get(place ? 'p:' + place : 't:' + parent); if (a) db.acc.set('t:' + t.id, a); }
+  changed('t', t.id); return t;
 }
 export function deleteTask(t) { for (const k of [...db.tasks.values()].filter(x => x.parent === t.id)) deleteTask(k); db.tasks.delete(t.id); changed('t', t.id); }
 export function addPage(name, is, parent) {
-  const n = { id: 'a-' + uid(), name: name.trim(), is, parents: parent ? [parent] : [], blocks: [], notes: [], resources: [], highlights: [], order: {}, tags: [], updated: Date.now() };
-  db.pages.set(n.id, n); reindex(); changed('p', n.id); return n;
+  const n = { id: 'a-' + uid(), name: name.trim(), is, parents: parent ? [parent] : [], blocks: [], notes: [], resources: [], highlights: [], order: {}, tags: [], updated: Date.now(), created: Date.now() };
+  if (is === 'project') n.small = true;
+  db.pages.set(n.id, n); reindex();
+  if (!db.me.owner && parent) { const a = db.acc.get('p:' + parent); if (a) db.acc.set('p:' + n.id, a); }
+  changed('p', n.id); return n;
 }
 
 /** The page's own text (first text block of a part). */
@@ -159,4 +165,148 @@ export function setText(n, part, s) {
   let b = n[part].find(x => x.kind === 'text');
   if (!b) { b = { id: uid(), kind: 'text', text: '', checked: false, open: false, chips: [], children: [] }; n[part].unshift(b); }
   b.text = s; touchPage(n);
+}
+
+// ---------- 2.6: sharing, chat, recents, progress method, countdown ----------
+db.shares = {};      // nodeId -> [{e, m:'r'|'w'}] (owner's c_share document)
+db.sharesAt = 0;
+db.chat = new Map(); // id -> {id, page, from, name, text, at}
+db.recent = [];      // [{id, at}] places opened lately, newest first (c_recent)
+db.recentAt = 0;
+db.acc = new Map();  // 'p:id' / 't:id' / 'm:id' -> {r, w, sr} as the cloud document has it (guests keep these)
+db.me = { email: '', name: '', owner: true };
+
+/** Who each place and task is shared with: same rules as the phone (Shares.compute). */
+export function access() {
+  const nodes = new Map(), tasks = new Map();
+  if (!Object.keys(db.shares).length) return { nodes, tasks };
+  for (const n of db.pages.values()) {
+    const r = new Set(), w = new Set(); let sr = null;
+    const q = [n.id], seen = new Set();
+    while (q.length) {
+      const id = q.shift(); if (seen.has(id)) continue; seen.add(id);
+      const ps = db.shares[id] || [];
+      if (ps.length && !sr) sr = 'p_' + safeId(id);
+      for (const p of ps) { r.add(p.e); if (p.m === 'w') w.add(p.e); }
+      const x = db.pages.get(id); if (x) q.push(...(x.parents || []));
+    }
+    if (r.size) nodes.set(n.id, { r: [...r].sort(), w: [...w].sort(), sr });
+  }
+  for (const t of db.tasks.values()) {
+    const r = new Set(), w = new Set(); let sr = null, x = t, guard = 0;
+    while (x && guard++ < 30) {
+      for (const p of x.places || []) { const a = nodes.get(p); if (!a) continue; a.r.forEach(v => r.add(v)); a.w.forEach(v => w.add(v)); if (!sr) sr = a.sr; }
+      x = x.parent ? db.tasks.get(x.parent) : null;
+    }
+    if (r.size) tasks.set(t.id, { r: [...r].sort(), w: [...w].sort(), sr });
+  }
+  return { nodes, tasks };
+}
+export const safeId = id => String(id).replace(/\//g, '_');
+
+/** Access of a page for the screen: the owner's own map, or (guest) what the cloud document says. */
+export function accessOf(n) {
+  if (!n) return null;
+  if (db.me.owner) return access().nodes.get(n.id) || null;
+  return db.acc.get('p:' + n.id) || null;
+}
+export function canWrite(n) {
+  if (db.me.owner) return true;
+  const a = accessOf(n);
+  return !!(a && a.w.includes(db.me.email));
+}
+/** Guests: the shared places at the top (their own sr), i.e. what they can open. */
+export function sharedRoots() {
+  return [...db.pages.values()].filter(n => { const a = db.acc.get('p:' + n.id); return a && a.sr === 'p_' + safeId(n.id); });
+}
+
+export function setShares(nodeId, people) {
+  if (people.length) db.shares[nodeId] = people; else delete db.shares[nodeId];
+  db.sharesAt = Date.now();
+  changed('s', 'share');
+  // Every document under the place gets new r/w lists.
+  const ids = new Set([nodeId, ...below(nodeId).map(x => x.id)]);
+  for (const id of ids) dirty.add('p:' + id);
+  for (const t of db.tasks.values()) if ((t.places || []).some(p => ids.has(p))) dirty.add('t:' + t.id);
+  for (const m of db.chat.values()) if (ids.has(m.page)) dirty.add('m:' + m.id);
+}
+
+export function chatOf(pageId) { return [...db.chat.values()].filter(m => m.page === pageId).sort((a, b) => a.at - b.at); }
+export function sendChat(n, text) {
+  const m = { id: uid(), page: n.id, from: db.me.email, name: db.me.name || db.me.email, text: text.trim(), at: Date.now() };
+  db.chat.set(m.id, m);
+  if (!db.me.owner) { const a = accessOf(n); if (a) db.acc.set('m:' + m.id, a); }
+  changed('m', m.id);
+  return m;
+}
+
+export function opened(id) {
+  db.recent = [{ id, at: Date.now() }, ...db.recent.filter(x => x.id !== id)].slice(0, 30);
+  db.recentAt = Date.now();
+  if (db.me.owner) changed('o', 'recent');
+}
+export function mergeRecent(list) {
+  const m = new Map(db.recent.map(x => [x.id, x.at]));
+  for (const x of list) if (!m.has(x.id) || m.get(x.id) < x.at) m.set(x.id, x.at);
+  db.recent = [...m.entries()].map(([id, at]) => ({ id, at })).sort((a, b) => b.at - a.at).slice(0, 30);
+}
+export function recents() {
+  const ok = n => n && n.is !== 'day' && !isDatabase(n) && !(!(n.parents || []).length && n.name === 'Home');
+  const openedL = db.recent.map(x => db.pages.get(x.id)).filter(ok).slice(0, 5);
+  const all = [...db.pages.values()].filter(ok);
+  const edited = [...all].sort((a, b) => (b.updated || 0) - (a.updated || 0)).slice(0, 5);
+  const created = all.filter(n => n.created).sort((a, b) => b.created - a.created).slice(0, 5);
+  return { opened: openedL, edited, created };
+}
+
+/** A project's own progress, the way picked for it (phone: Progress.java). -1 = nothing to count. */
+export function progressOfPage(n, seen = new Set()) {
+  if (!n || seen.has(n.id)) return -1;
+  seen.add(n.id);
+  const m = n.progMode || 'tasks';
+  if (m === 'manual') return Math.max(0, Math.min(100, n.progPct || 0));
+  if (m === 'project') return progressOfPage(db.pages.get(n.progArg), seen);
+  if (m === 'projects') {
+    const l = children(n.id).filter(isProject).map(c => progressOfPage(c, new Set(seen))).filter(p => p >= 0);
+    return l.length ? Math.round(l.reduce((s, p) => s + p, 0) / l.length) : -1;
+  }
+  if (m === 'date') {
+    const [s, e] = String(n.progArg || '').split('|').map(Number);
+    if (!e) return -1;
+    const now = Date.now();
+    if (now >= e) return 100;
+    return e <= s ? 0 : Math.max(0, Math.min(100, Math.floor(100 * (now - s) / (e - s))));
+  }
+  const l = tasksIn(n);
+  if (!l.length || !l.some(t => t.pct < 100)) return -1;
+  return progressOf(l);
+}
+export function progressLabel(n) {
+  const m = n.progMode || 'tasks';
+  if (m === 'projects') return 'projects inside';
+  if (m === 'project') { const p = db.pages.get(n.progArg); return p ? p.name : ''; }
+  if (m === 'date') { const e = Number(String(n.progArg || '').split('|')[1]); return e ? 'to ' + new Date(e).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' }) : ''; }
+  if (m === 'manual') return 'by hand';
+  return 'tasks';
+}
+
+/** 532B countdown: {big, label, icon, warn}. */
+export function countdown(h) {
+  if (!h.arg) return { big: '', label: h.arg2 || 'countdown', icon: 'hourglass' };
+  const target = new Date(h.arg.length > 10 ? h.arg.replace(' ', 'T') : h.arg + 'T00:00').getTime();
+  const now = Date.now(), past = now > target, d = Math.abs(target - now), days = Math.floor(d / 864e5);
+  const mode = h.mode || 'days';
+  let big;
+  if (mode === 'weeks') { const wk = Math.floor(days / 7), rest = days % 7; big = wk > 0 ? wk + 'w' + (rest ? ' ' + rest + 'd' : '') : rest + 'd'; }
+  else if (mode === 'time') { const hh = Math.floor(d / 36e5), mm = Math.floor(d / 6e4) % 60; big = hh >= 48 ? days + 'd ' + (hh % 24) + 'h' : hh + 'h ' + mm + 'm'; }
+  else big = String(past ? days : Math.ceil(d / 864e5));
+  const words = !h.arg2 ? (past ? 'since' : 'to go') : (past ? 'since ' : 'to ') + h.arg2;
+  return { big: (past ? '+' : '') + big, label: words, icon: 'hourglass', warn: past };
+}
+
+/** 529: shared text: Brain dump top; Journal -> today's entry; anywhere else top of Notes. */
+export function addShared(n, text) {
+  const part = 'notes';
+  const was = textOf(n[part]);
+  setText(n, part, text.trim() + (was.trim() ? '\n\n' + was.replace(/^\s+/, '') : ''));
 }

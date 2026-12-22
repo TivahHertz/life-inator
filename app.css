@@ -97,3 +97,23 @@ textarea.ed{width:100%;min-height:240px;border:1.5px solid var(--o);border-radiu
 table.dbt{border-collapse:collapse;font-size:15px;width:100%}
 table.dbt td,table.dbt th{border:1px solid var(--ln2);padding:4px 8px;text-align:left;vertical-align:top}
 @media(max-width:900px){.pane{position:fixed;left:76px;top:0;bottom:0;background:var(--bg);z-index:5}}
+/* 2.6 */
+.stat.warn{background:var(--ot);border-radius:var(--r);padding:6px 4px;color:var(--o)}.stat.warn small{color:var(--o)}
+.band .main small{display:block;text-align:center;color:var(--mu);font-size:13px}
+.circ.ro{pointer-events:none}
+.rw.in{padding-left:28px}
+.sheet .row.on{border:1.5px solid var(--o);border-radius:var(--r)}.sheet .row.on svg{color:var(--o)}
+.sheet .row em{margin-left:auto;font-style:normal;color:var(--mu);font-size:14px}
+.chat .msg{padding:6px 4px}.chat .msg small{color:var(--o);font-size:13px}.chat .msg.me small{color:var(--mu)}
+.chat .msg div{white-space:pre-wrap}
+.nrow{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:10px 6px;border-bottom:1px solid var(--ln2)}
+.nrow b{font:600 17px 'Barlow Semi Condensed'}.nrow span{color:var(--mu);font-size:15px}.nrow em{font-style:normal;color:var(--o);font-size:13px}
+.ntitle{font:700 26px Oxanium;border:0;background:none;color:var(--ink);width:100%;outline:none}
+img.ink{max-width:100%;border:1px solid var(--ln2);border-radius:var(--r);margin:8px 0}
+.cal .wk{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:4px}
+.cal .day{min-height:110px;border:1px solid var(--ln);border-radius:var(--r);padding:4px;display:flex;flex-direction:column;gap:3px;overflow:hidden}
+.cal .dn{font:500 13px Oxanium;color:var(--mu)}.cal .dn b{font:700 17px Oxanium;color:var(--ink)}
+.cal .day.today .dn b{color:var(--o)}
+.cal .day.first{border-color:var(--ink)}
+.cal .ev{display:block;text-align:left;background:var(--ot);border-radius:8px;padding:2px 5px;font-size:13px;line-height:1.25;color:var(--ink);overflow-wrap:anywhere}
+.cal .ev small{color:var(--mu);font-size:11px}
