@@ -127,10 +127,10 @@ async function put(k, body, title) {
     n.fileId = r.id; n.version = r.version;
   }
 }
-export async function add(text) {
+export async function add(text, note = null, part = null, quote = null) {
   await fresh('ask');
   const l = items();
-  l.push({ id: newId(), done: false, text: clean(text), device: 'iPad', at: Date.now(), note: null, part: null, quote: [], answer: null, answerAt: 0, archivedAt: 0 });
+  l.push({ id: newId(), done: false, text: clean(text), device: 'Website', at: Date.now(), note, part, quote: quote ? String(quote).split('\n').map(x => x.trim()).filter(Boolean) : [], answer: null, answerAt: 0, archivedAt: 0 });
   await put('ask', serialize(l, false), 'Ask Claude');
 }
 export async function edit(id, text) {

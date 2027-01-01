@@ -21,6 +21,8 @@ export function setShown(ids) { localStorage.setItem('li.cals', JSON.stringify(i
 export function extraIds() { return JSON.parse(localStorage.getItem('li.today.cals') || '[]'); }
 export function setExtra(ids) { localStorage.setItem('li.today.cals', JSON.stringify(ids)); cal.events = new Map(); cal.from = cal.to = null; cal.error = null; }
 
+/** Calendars a profile needs besides the ticked ones. */
+export function setMore(ids) { localStorage.setItem('li.cal.more', JSON.stringify(ids)); cal.events = new Map(); cal.from = cal.to = null; }
 export const dayKey = d => d.toLocaleDateString('sv');
 
 /** Loads the calendars once, then every shown calendar's events from `from` to `to` (Date). */
@@ -30,7 +32,7 @@ export async function load(from, to) {
   try {
     if (!cal.calendars.length) cal.calendars = (await g(`${API}/users/me/calendarList?maxResults=250`)).items || [];
     if (cal.from && cal.from <= from && cal.to >= to) return;
-    const ids = [...new Set([...shownIds(), ...extraIds()])];
+    const ids = [...new Set([...shownIds(), ...extraIds(), ...JSON.parse(localStorage.getItem('li.cal.more') || '[]')])];
     const by = new Map();
     for (const id of ids) {
       let page = '';
@@ -73,19 +75,65 @@ async function send(method, url, body) {
 const pad = n => String(n).padStart(2, '0');
 const local = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-/** f: {cal, id?, title, allDay, start: Date, end: Date, where, note, rrule}. Returns the saved event. */
-export async function saveEvent(f) {
+/** The event as Google keeps it (reminders, guests, the series' rule). */
+export async function getEvent(calId, id) { return send('GET', `${API}/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(id)}`); }
+function bodyOf(f) {
+  // R105: links stay at the end of the description, one a line.
+  const note = [f.note || '', ...(f.links || [])].filter(x => String(x).trim()).join('\n');
   const body = {
-    summary: f.title, location: f.where || '', description: f.note || '',
+    summary: f.title, location: f.where || '', description: note,
     start: f.allDay ? { date: dayKey(f.start) } : { dateTime: local(f.start), timeZone: TZ },
     end: f.allDay ? { date: dayKey(new Date(f.end.getFullYear(), f.end.getMonth(), f.end.getDate() + 1)) } : { dateTime: local(f.end), timeZone: TZ },
   };
-  // One date of a repeating event: change only that date, never the series.
-  if (!f.rec) body.recurrence = f.rrule ? ['RRULE:' + f.rrule] : [];
+  // R99: any number of notifications (pop-up or email); none set = the calendar's own.
+  if (f.rems) body.reminders = f.rems.length ? { useDefault: false, overrides: f.rems.map(([m, k]) => ({ method: k === 2 ? 'email' : 'popup', minutes: m })) } : { useDefault: true };
+  // R103: guests by email.
+  if (f.guests) body.attendees = f.guests.map(email => ({ email }));
+  return body;
+}
+/** The rule with an end just before `before` (R225: the series stops there; earlier dates stay). */
+function untilBefore(rule, before) {
+  const u = new Date(before.getTime() - 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  return rule.split(';').filter(x => !/^(UNTIL|COUNT)=/.test(x)).concat('UNTIL=' + u).join(';');
+}
+/**
+ * f: {cal, id?, rec?, how?: 'this'|'following'|'all', title, allDay, start: Date, end: Date, where, note, links, rems, guests, rrule}.
+ * One date of a repeating event changes only that date unless she picked This and following or All events (R225).
+ */
+export async function saveEvent(f) {
+  const body = bodyOf(f);
   const base = `${API}/calendars/${encodeURIComponent(f.cal)}/events`;
-  const r = f.id ? await send('PATCH', `${base}/${encodeURIComponent(f.id)}`, body) : await send('POST', base, body);
+  let r;
+  if (f.rec && (f.how === 'all' || f.how === 'following')) {
+    const m = await getEvent(f.cal, f.rec);
+    const rule = ((m.recurrence || []).find(x => x.startsWith('RRULE:')) || 'RRULE:').slice(6);
+    if (f.how === 'all') {
+      // Same dates, her new times and words.
+      const ms = m.start.date ? new Date(m.start.date + 'T00:00') : new Date(m.start.dateTime);
+      const len = f.end - f.start, st = new Date(ms.getFullYear(), ms.getMonth(), ms.getDate(), f.start.getHours(), f.start.getMinutes());
+      const b2 = bodyOf({ ...f, start: st, end: new Date(st.getTime() + len) });
+      b2.recurrence = f.rrule ? ['RRULE:' + f.rrule] : m.recurrence;
+      r = await send('PATCH', `${base}/${encodeURIComponent(f.rec)}`, b2);
+    } else {
+      await send('PATCH', `${base}/${encodeURIComponent(f.rec)}`, { recurrence: (m.recurrence || []).map(x => x.startsWith('RRULE:') ? 'RRULE:' + untilBefore(rule, f.origStart || f.start) : x) });
+      body.recurrence = ['RRULE:' + (f.rrule || rule.split(';').filter(x => !/^COUNT=/.test(x)).join(';'))];
+      r = await send('POST', base, body);
+    }
+  } else {
+    if (!f.rec) body.recurrence = f.rrule ? ['RRULE:' + f.rrule] : [];
+    r = f.id && !f.copy ? await send('PATCH', `${base}/${encodeURIComponent(f.id)}`, body) : await send('POST', base, body);
+  }
   cal.events = new Map(); cal.from = cal.to = null;
   return r;
+}
+/** R225: this date and the ones after it go; earlier ones stay. how: 'this' | 'following' | 'all'. */
+export async function deleteRepeating(e, how) {
+  if (how === 'this' || !e.rec) return deleteEvent(e.cal, e.id);
+  if (how === 'all') return deleteEvent(e.cal, e.rec);
+  const m = await getEvent(e.cal, e.rec);
+  const rule = ((m.recurrence || []).find(x => x.startsWith('RRULE:')) || 'RRULE:').slice(6);
+  await send('PATCH', `${API}/calendars/${encodeURIComponent(e.cal)}/events/${encodeURIComponent(e.rec)}`, { recurrence: (m.recurrence || []).map(x => x.startsWith('RRULE:') ? 'RRULE:' + untilBefore(rule, e.start) : x) });
+  cal.events = new Map(); cal.from = cal.to = null;
 }
 export async function deleteEvent(calId, id) {
   await send('DELETE', `${API}/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(id)}`);
@@ -111,3 +159,30 @@ export async function search(re, ids, from, to) {
   }
   return out.sort((a, b) => a.start - b.start);
 }
+
+/** Events of some calendars over a time frame, apart from the calendar's own (the Cacu page, searches). */
+export async function fetchEvents(ids, from, to) {
+  if (!cal.calendars.length) cal.calendars = (await g(`${API}/users/me/calendarList?maxResults=250`)).items || [];
+  const out = [];
+  for (const id of ids) {
+    let page = '';
+    do {
+      const r = await g(`${API}/calendars/${encodeURIComponent(id)}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin=${from.toISOString()}&timeMax=${to.toISOString()}${page ? '&pageToken=' + page : ''}`);
+      for (const e of r.items || []) {
+        if (e.status === 'cancelled') continue;
+        const allDay = !!(e.start && e.start.date);
+        out.push({ id: e.id, cal: id, title: e.summary || '(No title)', allDay, start: allDay ? new Date(e.start.date + 'T00:00') : new Date(e.start.dateTime), end: allDay ? new Date(e.end.date + 'T00:00') : new Date(e.end.dateTime), where: e.location || '', note: e.description || '', link: e.htmlLink, rec: e.recurringEventId || null, reminders: e.reminders || null });
+      }
+      page = r.nextPageToken || '';
+    } while (page);
+  }
+  return out;
+}
+/** The phone keeps a calendar as "name|account"; the website finds the same calendar by its name (its account's calendars only). */
+export function byKey(key) {
+  if (!key) return null;
+  const [name, acct] = String(key).split('|');
+  const l = cal.calendars.filter(c => (c.summaryOverride || c.summary) === name || c.summary === name);
+  return l.find(c => acct && (c.id === acct || (c.id || '').includes(acct))) || l[0] || null;
+}
+export const keyOf = c => (c.summary || '') + '|' + (c.primary ? c.id : (cal.calendars.find(x => x.primary) || {}).id || '');

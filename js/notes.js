@@ -156,3 +156,8 @@ export async function saveInk(n, inkObj, pngBlob) {
   }
   return save(n);
 }
+/** R143: a deleted note goes to Drive's trash (the phone treats a missing file as deleted on another device). */
+export async function trash(n) {
+  if (!n.fileId) return;
+  await g(`${API}/${n.fileId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) });
+}

@@ -1,7 +1,9 @@
 // Life-Inator data in the browser: the same pages and tasks as the Android app (same JSON fields).
 export const STATE_PCT = [0, 25, 50, 75, 100];
 export const STATES = ['Not started', 'Started', 'Working on it', 'Almost done', 'Done'];
-export const WHEN = ['Now', 'Week', 'Month', 'Semester', 'Year', 'Pool', 'Stand-by'];
+export const WHEN = ['Now', 'Week', 'Month', 'Semester', 'Year', 'Pool', 'Whenever', 'Stand-by'];
+export const CATS = ['Soul', 'Brain', 'Body', 'Mental', 'Activism', 'Home', 'Work', 'Bureaucracy', 'Family', 'Life management'];
+export const CAT_ICON = { Soul: 'flower-2', Brain: 'brain', Body: 'person-standing', Mental: 'heart', Activism: 'megaphone', Home: 'house', Work: 'paintbrush', Bureaucracy: 'file-text', Family: 'users', 'Life management': 'list-checks' };
 export const WHERE = ['Lounge', 'Active', 'Outside'];
 export const IMPORTANCE = ['Urgent', 'Someday', 'Whenever'];
 
@@ -48,9 +50,8 @@ export function key(t) { return t.order ? t.order : (t.created || 0); }
 export function sortTasks(l) {
   return l.sort((a, b) => {
     if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
-    const ad = a.pct >= 100, bd = b.pct >= 100;
-    if (ad !== bd) return ad ? 1 : -1;
-    if (key(a) !== key(b)) return key(a) - key(b);
+    // R153: a task ticked done stays where it is. 2.8.1 / R187: newest first.
+    if (key(a) !== key(b)) return key(b) - key(a);
     return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
   });
 }
@@ -61,7 +62,7 @@ export function placeNear(t, target, after) {
   const p = target.parent || null;
   const sib = sortTasks([...db.tasks.values()].filter(x => x !== t && (x.parent || null) === p));
   const i = sib.indexOf(target), a0 = key(target);
-  const b0 = after ? (i + 1 < sib.length ? key(sib[i + 1]) : a0 + 60000) : (i > 0 ? key(sib[i - 1]) : a0 - 60000);
+  const b0 = after ? (i + 1 < sib.length ? key(sib[i + 1]) : a0 - 60000) : (i > 0 ? key(sib[i - 1]) : a0 + 60000);
   t.parent = p; t.order = (a0 + b0) / 2;
   t.pinned = !!target.pinned && (after ? i + 1 < sib.length && !!sib[i + 1].pinned : true);
   touchTask(t);
@@ -158,7 +159,77 @@ export function touchPage(n) { n.updated = Date.now(); changed('p', n.id); }
 export function touchCards() { db.cardsAt = Date.now(); changed('c', 'today'); }
 export function touchShares() { db.sharesAt = Date.now(); changed('s', 'share'); }
 export function touchTask(t) { t.updated = Date.now(); changed('t', t.id); }
-export function setPct(t, p) { t.pct = Math.max(0, Math.min(100, p)); t.doneOn = t.pct >= 100 ? new Date().toLocaleDateString('sv') : null; touchTask(t); }
+export function setPct(t, p) {
+  t.pct = Math.max(0, Math.min(100, p)); t.doneOn = t.pct >= 100 ? new Date().toLocaleDateString('sv') : null;
+  if (t.pct >= 100 && repeats(t)) { repeatDone(t); return; }
+  touchTask(t);
+}
+
+// ---------- R222 repeating tasks (the phone's LifeStore): the task waits in Repeating until repLead days before it's due ----------
+const today = () => new Date().toLocaleDateString('sv');
+const ymdOf = d => d.toLocaleDateString('sv');
+const dayOf = s => { const [y, m, d] = s.slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d); };
+export const repeats = t => !!(t && t.repFreq);
+export function waiting(t) {
+  if (!t || !repeats(t) || !t.due || t.due.length < 10) return false;
+  const show = dayOf(t.due); show.setDate(show.getDate() - (t.repLead == null ? 3 : t.repLead));
+  return today() < ymdOf(show);
+}
+/** The next due day after from, by the task's rule (every N days, weeks on some weekdays, months, years). */
+export function nextDue(t, from) {
+  const c = dayOf(from), n = Math.max(1, t.repEvery || 1);
+  if (t.repFreq === 'day') c.setDate(c.getDate() + n);
+  else if (t.repFreq === 'week') {
+    const days = new Set(String(t.repDays || '').split(',').map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 7));
+    if (!days.size) c.setDate(c.getDate() + 7 * n);
+    else {
+      const ws = new Date(c); ws.setDate(ws.getDate() - c.getDay());
+      for (let i = 1; i < 7 * (n + 1); i++) {
+        const d = new Date(c); d.setDate(d.getDate() + i);
+        const weeks = Math.floor(Math.round((d - ws) / 864e5) / 7);
+        if (weeks !== 0 && weeks % n !== 0) continue;
+        if (days.has(d.getDay() + 1)) return ymdOf(d);
+      }
+      c.setDate(c.getDate() + 7 * n);
+    }
+  } else if (t.repFreq === 'month') c.setMonth(c.getMonth() + n);
+  else c.setFullYear(c.getFullYear() + n);
+  return ymdOf(c);
+}
+function resetTree(t) { t.pct = 0; t.doneOn = null; touchTask(t); for (const k of [...db.tasks.values()].filter(x => x.parent === t.id)) resetTree(k); }
+/** Done: the day is kept, the next due day is set, it and its subtasks start again. */
+export function repeatDone(t) {
+  const td = today();
+  t.repDone = [td, ...(t.repDone || [])].slice(0, 60);
+  const base = t.repFrom === 'done' || !t.due ? td : t.due.slice(0, 10);
+  let nx = nextDue(t, base);
+  while (nx <= td && t.repFrom !== 'done') nx = nextDue(t, nx);
+  t.due = nx; t.pct = 0; t.doneOn = null;
+  for (const k of [...db.tasks.values()].filter(x => x.parent === t.id)) resetTree(k);
+  touchTask(t);
+}
+/** Skip one: the next due day, nothing marked done. */
+export function skip(t) { if (!repeats(t)) return; t.due = nextDue(t, t.due ? t.due.slice(0, 10) : today()); touchTask(t); }
+/** R206: a full copy with everything in it; "Copy " in front; right above the original. */
+export function duplicateTask(t, parent = t.parent, top = true) {
+  const c = JSON.parse(JSON.stringify(t));
+  c.id = uid(); c.parent = parent || null; if (top) c.name = 'Copy ' + c.name;
+  c.created = c.updated = Date.now(); if (top) c.order = (t.order || t.created || 0) + 1;
+  db.tasks.set(c.id, c); changed('t', c.id);
+  for (const k of [...db.tasks.values()].filter(x => x.parent === t.id)) duplicateTask(k, c.id, false);
+  return c;
+}
+/** R207: a full copy of a page or project with everything inside it (pages, tasks), "Copy " in front. */
+export function duplicatePage(n, parents = n.parents, top = true) {
+  const c = JSON.parse(JSON.stringify(n));
+  c.id = 'a-' + uid(); c.parents = [...(parents || [])]; if (top) c.name = 'Copy ' + c.name;
+  c.created = c.updated = Date.now();
+  db.pages.set(c.id, c); changed('p', c.id);
+  for (const t of [...db.tasks.values()].filter(x => !x.parent && (x.places || []).includes(n.id))) { const k = duplicateTask(t, null, false); k.places = k.places.map(p => p === n.id ? c.id : p); touchTask(k); }
+  for (const k of [...db.pages.values()].filter(x => (x.parents || [])[0] === n.id)) duplicatePage(k, [c.id], false);
+  reindex();
+  return c;
+}
 export function addTask(name, parent, place) {
   const t = { id: uid(), name: name.trim(), parent: parent || null, pct: 0, tags: [], sections: [], places: place ? [place] : [], created: Date.now(), updated: Date.now(), archived: false, pinned: false, order: 0 };
   db.tasks.set(t.id, t);
@@ -191,6 +262,19 @@ db.recent = [];      // [{id, at}] places opened lately, newest first (c_recent)
 db.recentAt = 0;
 db.acc = new Map();  // 'p:id' / 't:id' / 'm:id' -> {r, w, sr} as the cloud document has it (guests keep these)
 db.me = { email: '', name: '', owner: true };
+db.settings = { app: {}, cal: {} }; // R155: the phone's synced settings (c_settings), each value as {t, v}
+db.settingsAt = 0;
+
+/** A synced setting (Cacu, mail rules, calendar profiles): its value, or def. */
+export function setting(k, def, part = 'app') { const x = (db.settings[part] || {})[k]; return x == null ? def : x.v; }
+export function setSetting(k, v, part = 'app') {
+  db.settings[part] = db.settings[part] || {};
+  if (v == null) delete db.settings[part][k];
+  // The phone reads each key as the type it was saved with, so an existing key keeps its type.
+  else if (db.settings[part][k]) db.settings[part][k] = { t: db.settings[part][k].t, v: db.settings[part][k].t === 'set' ? [...v] : v };
+  else db.settings[part][k] = { t: typeof v === 'boolean' ? 'b' : typeof v === 'number' ? (Number.isInteger(v) ? (Math.abs(v) > 2147483647 ? 'l' : 'i') : 'f') : Array.isArray(v) ? 'set' : 's', v };
+  db.settingsAt = Date.now(); changed('g', 'settings');
+}
 
 /** Who each place and task is shared with: same rules as the phone (Shares.compute). */
 export function access() {
@@ -286,6 +370,13 @@ export function progressOfPage(n, seen = new Set()) {
     const l = children(n.id).filter(isProject).map(c => progressOfPage(c, new Set(seen))).filter(p => p >= 0);
     return l.length ? Math.round(l.reduce((s, p) => s + p, 0) / l.length) : -1;
   }
+  if (m === 'stages') {
+    // R25: every project inside (each by its own progress) together with this project's own tasks as one more.
+    const l = children(n.id).filter(isProject).map(c => progressOfPage(c, new Set(seen))).filter(p => p >= 0);
+    const own = tasksIn(n, false).filter(t => !t.archived);
+    if (own.length) l.push(progressOf(own));
+    return l.length ? Math.round(l.reduce((s, p) => s + p, 0) / l.length) : -1;
+  }
   if (m === 'date') {
     const [s, e] = String(n.progArg || '').split('|').map(Number);
     if (!e) return -1;
@@ -300,6 +391,7 @@ export function progressOfPage(n, seen = new Set()) {
 export function progressLabel(n) {
   const m = n.progMode || 'tasks';
   if (m === 'projects') return 'projects inside';
+  if (m === 'stages') return 'project stages';
   if (m === 'project') { const p = db.pages.get(n.progArg); return p ? p.name : ''; }
   if (m === 'date') { const e = Number(String(n.progArg || '').split('|')[1]); return e ? 'to ' + new Date(e).toLocaleDateString('en-GB', { day: 'numeric', month: 'numeric' }) : ''; }
   if (m === 'manual') return 'by hand';
